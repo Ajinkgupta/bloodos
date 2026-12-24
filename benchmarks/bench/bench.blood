@@ -1,0 +1,51 @@
+namespace bench
+
+priv fn show(what: str, cycles: u64, n: u64) needs { bloodos.Sys } {
+    let khz = bloodos.system().tsc_khz
+    let each = cycles / n
+    bloodos.println("$what: $each cycles, ${each * 1_000_000 / khz} ns")
+}
+
+/// Microbenchmarks. Numbers depend on the machine and on whether QEMU emulates or virtualizes.
+pub fn main() {
+    provide { bloodos.Sys } {
+        let a = bloodos.args()
+        if a.len() > 0 && a[0] == "echo" {
+            // Partner for the message round trip: answer until an empty message.
+            let b: [u8; 64] = [0; 64]
+            while bloodos.Sys.recv(mut b) > 8 { let _ = bloodos.Sys.send(bloodos.word(b, 0), b[8..16]) }
+            return
+        }
+        if a.len() > 0 { return }
+        let n: u64 = 20_000
+        let t = bloodos.Sys.rdtsc()
+        for _ in 0..n { let _ = bloodos.Sys.getpid() }
+        show("system call", bloodos.Sys.rdtsc() - t, n)
+
+        let pid = bloodos.spawn(bloodos.Spec { path: "/system/bin/bench", name: "echo", args: "echo", caps: bloodos.IPC, pages: 200 })
+        if pid < 0 {
+            bloodos.println("bench: ${bloodos.error_text(pid)}")
+            return
+        }
+        let b: [u8; 64] = [0; 64]
+        let rounds: u64 = 5000
+        let t2 = bloodos.Sys.rdtsc()
+        for _ in 0..rounds {
+            let _ = bloodos.Sys.send(pid.to_u64(), "12345678")
+            let _ = bloodos.Sys.recv(mut b)
+        }
+        show("message round trip (2 switches)", bloodos.Sys.rdtsc() - t2, rounds)
+        let _ = bloodos.Sys.send(pid.to_u64(), "")
+        let _ = bloodos.wait(pid.to_u64())
+
+        let t3 = bloodos.Sys.rdtsc()
+        for _ in 0..50u64 {
+            let p = bloodos.spawn(bloodos.Spec { path: "/system/bin/bench", name: "exit", args: "exit", pages: 200 })
+            if p > 0 { let _ = bloodos.wait(p.to_u64()) }
+        }
+        show("create, run and reap a process", bloodos.Sys.rdtsc() - t3, 50)
+        let s = bloodos.system()
+        bloodos.println("memory in use: ${(s.pages - s.free) * 4} KiB with ${s.procs} processes")
+        bloodos.println("bench: done")
+    }
+}

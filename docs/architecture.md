@@ -26,7 +26,7 @@ record and prints a report. A failed Blood check (overflow, bounds) takes the sa
   A CPU budget (total milliseconds) is spent and does not come back.
 - Killing a process kills its descendants.
 
-## Known limits of 0.0.1
+## Known limits of 0.0.2
 
 One CPU. No networking, no disk (files are lost at power-off), no GPU, no model access. No priorities.
 No protection from speculative-execution attacks. Legacy PIC and PIT only. Not independently

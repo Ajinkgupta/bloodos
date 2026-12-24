@@ -1,0 +1,14 @@
+namespace worker
+
+test "a damaged checkpoint restarts the work" {
+    assert restore("4000 550\n") == (4000, 550)
+    for bad in ["", "4000", "4001 5", "999999999 1", "2000 9999", "x y", "1 2 3"] { assert restore(bad) == (0, 0) }
+}
+
+test "primes below 100" {
+    let n: u64 = 0
+    for i in 0..100u64 {
+        if is_prime(i) { n += 1 }
+    }
+    assert n == 25
+}

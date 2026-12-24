@@ -1,0 +1,53 @@
+namespace worker
+
+/// An example agent: a long computation (counting primes) that survives being stopped.
+///
+/// After each step it saves a checkpoint, and it continues from the last one when started again.
+/// It holds no capability except its own workspace.
+priv fn is_prime(n: u64) -> bool {
+    if n < 2 { return false }
+    let d: u64 = 2
+    while d * d <= n {
+        if n % d == 0 { return false }
+        d += 1
+    }
+    true
+}
+
+priv const STEP: u64 = 2000
+priv const LAST: u64 = 100_000
+
+/// "next found" from a checkpoint, or a fresh start when it is missing or damaged.
+pub fn restore(s: str) -> (u64, u64) {
+    let w = bloodos.words(s.trim())
+    if w.len() != 2 { return (0, 0) }
+    let next = std.num.parse_u64(w[0]) ?? 0
+    let found = std.num.parse_u64(w[1]) ?? 0
+    if next % STEP != 0 || next > LAST || found > next { (0, 0) } else { (next, found) }
+}
+
+pub fn main() {
+    provide { bloodos.Sys } {
+        let dir = ""
+        for p in bloodos.processes() {
+            if p.pid == bloodos.Sys.getpid() { dir = p.workspace.clone() }
+        }
+        let saved = if bloodos.read_file("$dir/checkpoint") is .Ok(d) { std.text.from_utf8_lossy(d) } else { "" }
+        let state = restore(saved)
+        let next = state.0
+        let found = state.1
+        let log = if bloodos.read_file("$dir/log") is .Ok(d) { std.text.from_utf8_lossy(d) } else { "" }
+        log.push(if next > 0 { "resumed at $next\n" } else { "started\n" })
+        let _ = bloodos.write_file("$dir/log", log)
+        while next < LAST {
+            for n in next..next + STEP {
+                if is_prime(n) { found += 1 }
+            }
+            next += STEP
+            if bloodos.write_file("$dir/checkpoint", "$next $found\n") < 0 { bloodos.Sys.exit(1) }
+            let _ = bloodos.Sys.sleep(20)
+        }
+        log.push("done: $found primes below $LAST\n")
+        let _ = bloodos.write_file("$dir/log", log)
+    }
+}

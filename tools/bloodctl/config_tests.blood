@@ -1,0 +1,29 @@
+namespace bloodctl
+
+priv fn why(src: str) -> str {
+    try { let _ = parse(src)?; "accepted" } catch { BadConfig { why, .. } => why }
+}
+
+test "the template is valid and grants only the workspace" {
+    let c = parse(template("dev", "/system/bin/worker"))?
+    assert c.name == "dev" && c.caps == bloodos.FS_READ | bloodos.FS_WRITE
+    assert c.cpu_percent == 25 && c.memory_mb == 4
+}
+
+test "permissions map to capabilities" {
+    let c = parse("[agent]\nname = \"a\"\n[permissions]\nfilesystem = \"none\"\nipc = true\nspawn = true\n")?
+    assert c.caps == bloodos.IPC | bloodos.SPAWN
+}
+
+test "anything not understood is refused" {
+    let head = "[agent]\nname = \"a\"\n"
+    assert why(head) == "accepted"
+    assert why("${head}[permissions]\nnetwork = \"allowlist\"\n") == "unknown setting network in [permissions]"
+    assert why("${head}[budget]\n") == "unknown section [budget]"
+    assert why("${head}[resources]\ncpu_percent = 0\n") == "number must be from 1 to 100"
+    assert why("${head}[resources]\nmemory_mb = -1\n") == "expected a number"
+    assert why("${head}[permissions]\nspawn = yes\n") == "expected true or false"
+    assert why("${head}junk\n") == "expected key = value"
+    assert why("[agent]\nname = \"../x\"\n") != "accepted"
+    assert why("[agent]\nname = \"a\"\nprogram = \"/agents/b/x\"\n") != "accepted"
+}

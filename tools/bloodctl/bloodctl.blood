@@ -1,0 +1,176 @@
+namespace bloodctl
+
+// Configuration lives outside the workspace: an agent must not be able to edit its own limits.
+priv fn config_path(name: str) -> str { "/config/agents/$name.toml" }
+
+priv fn say(s: str) needs { bloodos.Sys } { bloodos.println(s) }
+
+priv fn usage() -> u64 needs { bloodos.Sys } {
+    say("bloodctl status")
+    say("bloodctl agent create NAME [PROGRAM]")
+    say("bloodctl agent start|stop|inspect|logs NAME")
+    say("bloodctl agent list")
+    say("bloodctl shutdown|reboot")
+    2
+}
+
+priv fn failed(what: str, code: i64) -> u64 needs { bloodos.Sys } {
+    say("$what: ${bloodos.error_text(code)}")
+    1
+}
+
+/// The running process of an agent. Its workspace is set by the kernel, so it cannot be faked by a name.
+priv fn running(name: str) -> Option<bloodos.ProcInfo> needs { bloodos.Sys } {
+    for p in move bloodos.processes() {
+        if p.workspace == "/agents/$name" && p.name == name && p.state != 6 { return .Some(p) }
+    }
+    .None
+}
+
+priv fn load(name: str) -> Option<Config> needs { bloodos.Sys } {
+    if !name_ok(name) {
+        say("not an agent name: $name")
+        return .None
+    }
+    match bloodos.read_file(config_path(name)) {
+        .Err(e) => {
+            let _ = failed("agent $name", e)
+            .None
+        }
+        .Ok(d) => {
+            try {
+                let c = parse(std.text.from_utf8_lossy(d))?
+                if c.name != name { fail BadConfig { line: 0, why: "agent.name does not match the file" } }
+                .Some(c)
+            } catch {
+                BadConfig { line, why } => {
+                    say("${config_path(name)}:$line: $why")
+                    .None
+                }
+            }
+        }
+    }
+}
+
+priv fn create(name: str, program: str) -> u64 needs { bloodos.Sys } {
+    if !name_ok(name) {
+        say("agent names are 1-24 of a-z, 0-9 and -")
+        return 1
+    }
+    if bloodos.read_file(config_path(name)) is .Ok(_) {
+        say("agent $name already exists")
+        return 1
+    }
+    let r = bloodos.write_file(config_path(name), template(name, program))
+    if r < 0 { return failed("create", r) }
+    say("created ${config_path(name)}")
+    0
+}
+
+priv fn start(name: str) -> u64 needs { bloodos.Sys } {
+    if running(name) is .Some(p) {
+        say("agent $name is already running, pid ${p.pid}")
+        return 1
+    }
+    let .Some(c) = load(name) else { return 1 }
+    let pid = bloodos.spawn(bloodos.Spec {
+        path: c.program.clone(), name: name.clone(), args: c.args.clone(), workspace: "/agents/$name", caps: c.caps,
+        pages: c.memory_mb * 256, procs: c.max_processes, share: c.cpu_percent, budget_ms: c.cpu_budget_ms,
+        storage_pages: c.storage_kb / 4
+    })
+    if pid < 0 { return failed("start $name", pid) }
+    say("agent $name started, pid $pid")
+    0
+}
+
+priv fn stop(name: str) -> u64 needs { bloodos.Sys } {
+    let .Some(p) = running(name) else {
+        say("agent $name is not running")
+        return 1
+    }
+    let r = bloodos.Sys.kill(p.pid)
+    if r < 0 { return failed("stop $name", r) }
+    say("agent $name stopped")
+    0
+}
+
+priv fn inspect(name: str) -> u64 needs { bloodos.Sys } {
+    let .Some(c) = load(name) else { return 1 }
+    say("NAME          ${c.name}")
+    say("ROLE          ${c.role}")
+    say("PROGRAM       ${c.program}")
+    say("WORKSPACE     /agents/${c.name}")
+    say("CONFIGURED    ${bloodos.cap_names(c.caps)}")
+    match running(name) {
+        .None => say("STATE         stopped")
+        .Some(p) => {
+            say("STATE         ${bloodos.state_name(p.state)}, pid ${p.pid}")
+            say("CAPABILITIES  ${bloodos.cap_names(p.caps)}")
+            say("MEMORY        ${p.pages * 4} of ${p.page_quota * 4} KiB")
+            say("STORAGE       ${p.storage_used * 4} of ${p.storage_pages * 4} KiB")
+            say("CPU           ${p.cpu_ms} ms used, at most ${p.share}%")
+        }
+    }
+    0
+}
+
+priv fn list() -> u64 needs { bloodos.Sys } {
+    for f in bloodos.files() {
+        if f.path.starts_with("/config/agents/") && f.path.ends_with(".toml") {
+            let name = f.path["/config/agents/".len()..f.path.len() - 5]
+            let state = match running(name) { .Some(p) => "${bloodos.state_name(p.state)}  pid ${p.pid}", .None => "stopped" }
+            say("$name  $state")
+        }
+    }
+    0
+}
+
+priv fn logs(name: str) -> u64 needs { bloodos.Sys } {
+    if !name_ok(name) { return usage() }
+    match bloodos.read_file("/agents/$name/log") {
+        .Ok(d) => {
+            bloodos.print(std.text.from_utf8_lossy(d))
+            0
+        }
+        .Err(e) => failed("logs $name", e)
+    }
+}
+
+priv fn status() -> u64 needs { bloodos.Sys } {
+    let s = bloodos.system()
+    let agents: u64 = 0
+    for p in bloodos.processes() {
+        if p.workspace.starts_with("/agents/") && p.state != 6 { agents += 1 }
+    }
+    say("SYSTEM   ONLINE")
+    say("MEMORY   ${(s.pages - s.free) / 256} MB / ${s.pages / 256} MB")
+    say("AGENTS   $agents active")
+    say("UPTIME   ${s.up_ms / 1000} s")
+    0
+}
+
+priv fn run(a: Vec<str>) -> u64 needs { bloodos.Sys } {
+    if a.len() == 0 { return usage() }
+    match a[0] {
+        "status" => status()
+        "shutdown" => failed("shutdown", bloodos.Sys.power(0))
+        "reboot" => failed("reboot", bloodos.Sys.power(1))
+        "agent" => {
+            if a.len() == 2 && a[1] == "list" { return list() }
+            if a.len() < 3 { return usage() }
+            match a[1] {
+                "create" => create(a[2], if a.len() > 3 { a[3].clone() } else { "/system/bin/worker" })
+                "start" => start(a[2])
+                "stop" => stop(a[2])
+                "inspect" => inspect(a[2])
+                "logs" => logs(a[2])
+                _ => usage()
+            }
+        }
+        _ => usage()
+    }
+}
+
+pub fn main() {
+    provide { bloodos.Sys } { bloodos.Sys.exit(run(bloodos.args())) }
+}

@@ -1,0 +1,107 @@
+namespace bloodctl
+
+/// An agent's configuration: a small, strict subset of TOML (docs/agents.md).
+pub struct Config {
+    pub name: str = ""
+    pub role: str = ""
+    pub program: str = "/system/bin/worker"
+    pub args: str = ""
+    pub memory_mb: u64 = 4
+    pub storage_kb: u64 = 64
+    pub max_processes: u64 = 0
+    pub cpu_percent: u64 = 25
+    pub cpu_budget_ms: u64 = 0
+    pub caps: u64 = 12
+}
+
+@derive(Show)
+pub struct BadConfig { pub line: u64, pub why: str }
+
+/// 1 to 24 lower-case letters, digits or `-`: safe as a path component.
+pub fn name_ok(s: str) -> bool {
+    if s.len() == 0 || s.len() > 24 { return false }
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+    }
+    true
+}
+
+priv fn text(v: str, line: u64) -> str fails { BadConfig } {
+    if v.len() < 2 || !v.starts_with("\"") || !v.ends_with("\"") { fail BadConfig { line, why: "expected a \"string\"" } }
+    let s = v[1..v.len() - 1]
+    if s.contains("\"") || s.contains("\\") { fail BadConfig { line, why: "quotes and escapes are not supported in strings" } }
+    if s.len() > 96 { fail BadConfig { line, why: "string longer than 96 bytes" } }
+    s.clone()
+}
+
+priv fn number(v: str, line: u64, lo: u64, hi: u64) -> u64 fails { BadConfig } {
+    let n = std.num.parse_u64(v) catch { _ => fail BadConfig { line, why: "expected a number" } }
+    if n < lo || n > hi { fail BadConfig { line, why: "number must be from $lo to $hi" } }
+    n
+}
+
+priv fn flag(v: str, line: u64) -> bool fails { BadConfig } {
+    if v == "true" { return true }
+    if v == "false" { return false }
+    fail BadConfig { line, why: "expected true or false" }
+}
+
+priv fn with_cap(caps: u64, cap: u64, on: bool) -> u64 { if on { caps | cap } else { caps & ~cap } }
+
+/// Every key must be known and every value in range. An unknown setting is refused, not ignored,
+/// so a limit the system cannot enforce is never silently dropped.
+pub fn parse(src: str) -> Config fails { BadConfig } {
+    let c = Config {}
+    let section = ""
+    let line: u64 = 0
+    for raw in src.lines() {
+        line += 1
+        let s = raw.trim()
+        if s.len() == 0 || s.starts_with("#") { continue }
+        if s.starts_with("[") {
+            if !s.ends_with("]") { fail BadConfig { line, why: "unclosed section" } }
+            section = s[1..s.len() - 1].clone()
+            if !(section == "agent" || section == "resources" || section == "permissions") {
+                fail BadConfig { line, why: "unknown section [$section]" }
+            }
+            continue
+        }
+        let eq = s.find("=") catch { _ => fail BadConfig { line, why: "expected key = value" } }
+        let key = s[0..eq].trim()
+        let v = s[eq + 1..s.len()].trim()
+        match "$section.$key" {
+            "agent.name" => c.name = text(v, line)?
+            "agent.role" => c.role = text(v, line)?
+            "agent.program" => c.program = text(v, line)?
+            "agent.args" => c.args = text(v, line)?
+            "resources.memory_mb" => c.memory_mb = number(v, line, 1, 1024)?
+            "resources.storage_kb" => c.storage_kb = number(v, line, 0, 8192)?
+            "resources.max_processes" => c.max_processes = number(v, line, 0, 16)?
+            "resources.cpu_percent" => c.cpu_percent = number(v, line, 1, 100)?
+            "resources.cpu_budget_ms" => c.cpu_budget_ms = number(v, line, 0, 86_400_000)?
+            "permissions.filesystem" => {
+                let fs = text(v, line)?
+                if fs == "none" { c.caps = c.caps & ~12 } else if fs != "workspace-only" {
+                    fail BadConfig { line, why: "filesystem must be \"workspace-only\" or \"none\"" }
+                }
+            }
+            "permissions.console" => c.caps = with_cap(c.caps, bloodos.CONSOLE, flag(v, line)?)
+            "permissions.ipc" => c.caps = with_cap(c.caps, bloodos.IPC, flag(v, line)?)
+            "permissions.spawn" => c.caps = with_cap(c.caps, bloodos.SPAWN, flag(v, line)?)
+            _ => fail BadConfig { line, why: "unknown setting $key in [$section]" }
+        }
+    }
+    if !name_ok(c.name) { fail BadConfig { line: 0, why: "agent.name must be 1-24 of a-z, 0-9 and -" } }
+    if !c.program.starts_with("/system/bin/") && !c.program.starts_with("/agents/${c.name}/") {
+        fail BadConfig { line: 0, why: "agent.program must be in /system/bin or the agent's workspace" }
+    }
+    c
+}
+
+pub fn template(name: str, program: str) -> str {
+    let s = "[agent]\nname = \"$name\"\nrole = \"worker\"\nprogram = \"$program\"\n"
+    s.push("\n[resources]\nmemory_mb = 4\nstorage_kb = 64\nmax_processes = 0\ncpu_percent = 25\ncpu_budget_ms = 0\n")
+    s.push("\n[permissions]\nfilesystem = \"workspace-only\"\nconsole = false\nipc = false\nspawn = false\n")
+    s
+}

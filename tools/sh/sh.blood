@@ -87,6 +87,7 @@ priv fn help() needs { bloodos.Sys } {
     bloodos.println("rm FILE           delete a file")
     bloodos.println("kill PID          end a process and its children")
     bloodos.println("reboot, shutdown")
+    bloodos.println("bloodctl          manage agents")
     bloodos.println("PROGRAM [ARGS] [&]  run from /system/bin, & for background")
 }
 

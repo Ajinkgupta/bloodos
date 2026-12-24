@@ -44,7 +44,7 @@ pre::after{content:"\\2588";color:#ff6b6b}
 <script>
 const t=document.getElementById('t'),h=document.querySelector('header');let s='',q=Promise.resolve();
 const send=x=>q=q.then(()=>fetch('key',{method:'POST',headers:{'X-BloodOS':'1'},body:x})).catch(()=>{});
-for(const c of ['help','status','ps','ls','hello agent','attack all']){const b=document.createElement('button');
+for(const c of ['help','status','ps','ls','attack all','bloodctl agent create dev','bloodctl agent start dev','bloodctl agent inspect dev','bloodctl agent logs dev']){const b=document.createElement('button');
 b.textContent=c;b.onclick=()=>{send(c+'\\r');t.focus()};h.append(b)}
 function put(x){for(const c of x){if(c=='\\b')s=s.slice(0,-1);else if(c!='\\r')s+=c}
 s=s.slice(-60000);const end=t.scrollHeight-t.scrollTop-t.clientHeight<40;t.textContent=s;if(end)t.scrollTop=t.scrollHeight}

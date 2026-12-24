@@ -1,0 +1,7 @@
+Package {
+    name: "worker"
+    entry: "worker.main"
+    caps: []
+    deps: [Dep { name: "bloodos", allow_ffi: true, caps: [] }]
+    
+}

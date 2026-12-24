@@ -7,12 +7,12 @@ MKISO := tools/image-builder/mkiso.sh
 ARCH := kernel/arch/x86_64
 RT := sdk/runtime/start.S sdk/runtime/rt.c
 
-PROGRAMS := init sh hello spin attack
+PROGRAMS := init sh bloodctl worker bench hello spin attack
 BINS := $(PROGRAMS:%=build/%)
 FILES := $(foreach p,$(PROGRAMS),build/$(p)=/system/bin/$(p))
 SDK := $(wildcard sdk/blood/*.blood sdk/runtime/*) tools/image-builder/bloodc.py
 
-.PHONY: all toolchain kernel image run test check unit boot-test clean web
+.PHONY: all toolchain kernel image run test check unit boot-test benchmark clean web
 all: image
 
 toolchain: ; scripts/toolchain.sh $(BLOOD_VERSION) $(LIMINE_COMMIT)
@@ -23,6 +23,10 @@ build/bloodos.elf: $(shell find kernel -name '*.blood' -o -name '*.S' -o -name '
 build/init: services/init/init.blood $(SDK)
 	@$(BLOODC) user init.main $@ $(RT)
 build/%: tools/%/*.blood $(SDK)
+	@$(BLOODC) user $*.main $@ $(RT)
+build/%: examples/%/*.blood $(SDK)
+	@$(BLOODC) user $*.main $@ $(RT)
+build/%: benchmarks/%/*.blood $(SDK)
 	@$(BLOODC) user $*.main $@ $(RT)
 build/%: tests/programs/%/*.blood $(SDK)
 	@$(BLOODC) user $*.main $@ $(RT)
@@ -44,7 +48,9 @@ web: image
 
 test: check unit boot-test
 check: ; $(BLOOD) check
-unit: ; $(BLOOD) test kernel
+unit: ; $(BLOOD) test kernel && $(BLOOD) test bloodctl && $(BLOOD) test worker
 boot-test: image build/test-panic.iso build/test-trap.iso
 	python3 tests/boot/boot_test.py
+benchmark: image
+	python3 tests/boot/boot_test.py bench
 clean: ; rm -rf build

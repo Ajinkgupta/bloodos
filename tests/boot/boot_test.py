@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Boot BloodOS in QEMU and drive it over the serial console, as a user would.
 
-    boot_test.py [bios] [uefi] [panic] [trap]     (default: all, two at a time)
+    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench]     (default: all, two at a time)
 """
 import concurrent.futures, os, re, subprocess, sys, tempfile, threading, time, pathlib
 
@@ -118,7 +118,53 @@ def trap():
         vm.close()
 
 
-CASES = {"bios": bios, "uefi": uefi, "panic": panic, "trap": trap}
+def agents():
+    """An agent's life: create, run, stop half-way, resume from its checkpoint, finish."""
+    vm = VM("build/bloodos.iso")
+    try:
+        vm.expect(r"^bloodos:~\$ ", 25)
+        vm.run("bloodctl agent create dev", "created /config/agents/dev.toml")
+        vm.run("bloodctl agent create dev", "already exists")
+        vm.run("bloodctl agent create ../x", "agent names are")
+        vm.run("bloodctl agent start dev", r"agent dev started, pid \d+")
+        vm.run("bloodctl agent start dev", "already running")
+        vm.run("bloodctl agent inspect dev", r"CAPABILITIES +fs.read,fs.write$", r"at most 25%")
+        vm.run("bloodctl status", "AGENTS +1 active")
+        end = time.time() + 10
+        while "not found" in (seen := vm.run("cat /agents/dev/checkpoint", r"^(\d+ \d+|.*not found)$")[0].group(1)):
+            assert time.time() < end, "no checkpoint appeared"
+        vm.run("bloodctl agent stop dev", "agent dev stopped")
+        vm.run("bloodctl agent list", r"^dev +stopped$")
+        at = int(vm.run("cat /agents/dev/checkpoint", r"^(\d+) \d+$")[0].group(1))
+        assert 0 < at < 100000, f"stopped at {at}, not half-way"
+        vm.run("bloodctl agent start dev", "started")
+        end = time.time() + 25
+        while "done" not in vm.run("bloodctl agent logs dev", r"^(done.*|(re)?started?.*|resumed at .*)$")[0].group(0):
+            if re.search(r"^done: 9592 primes", vm.text, re.M):
+                break
+            assert time.time() < end, "agent did not finish"
+            time.sleep(0.3)
+        log = vm.run("bloodctl agent logs dev", rf"^started$", rf"^resumed at {at}$", r"^done: 9592 primes below 100000$")
+        # A setting the kernel cannot enforce must stop the agent from starting.
+        vm.run("write /config/agents/net.toml network = true")
+        vm.run("bloodctl agent start net", r"net.toml:1: unknown setting")
+        return f"checkpointed at {at}, resumed and finished"
+    finally:
+        vm.close()
+
+
+def bench():
+    vm = VM("build/bloodos.iso")
+    try:
+        vm.expect(r"^bloodos:~\$ ", 25)
+        start = vm.at
+        vm.run("bench", "bench: done", timeout=30)
+        return "\n" + vm.text[start:].split("bench: done")[0].strip()
+    finally:
+        vm.close()
+
+
+CASES = {"bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
 names = sys.argv[1:] or list(CASES)
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(2) as pool:
