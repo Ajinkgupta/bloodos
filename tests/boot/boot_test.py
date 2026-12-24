@@ -61,6 +61,8 @@ def session(vm):
     vm.run("cat /tmp/note", "not found")
     vm.run("rm /system/bin/sh", "permission denied")
     vm.run("nonsense", "unknown command")
+    vm.run("heap", "^heap: ok$", timeout=20)
+    vm.run("hash speed", r"^sha256 \d+ MiB/s$", r"^blake3 \d+ MiB/s$")
     # Preemption: two programs that never yield, and the shell still answers.
     vm.run("spin &", r"^\[\d+\]")
     pid = vm.run("spin &", r"^\[(\d+)\]")[0].group(1)
@@ -330,6 +332,7 @@ def net():
         start = vm.at
         vm.run("cat /big", timeout=30)
         assert Site.big.decode() in vm.text[start:], "the download differs"
+        vm.run("hash sha256 /big", rf"^{hashlib.sha256(Site.big).hexdigest()}  /big$")
         vm.run("net get http://10.0.2.2:1/", "no answer or refused", timeout=15)
         # The shell writes one line at a time, so fetch the configuration instead.
         conf = (f'[agent]\nname = "probe"\nprogram = "/system/bin/netprobe"\n'

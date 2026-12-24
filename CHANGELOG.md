@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- `hash`: SHA-256 and BLAKE3 of files.
+- Fixed: the program runtime could hand out memory twice when a program used large buffers.
+
 ## 0.1.0
 
 - Files are kept on a VirtIO disk, with saves that survive a power cut.

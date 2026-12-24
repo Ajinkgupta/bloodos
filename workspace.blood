@@ -1,1 +1,1 @@
-Workspace { members: ["kernel", "sdk/blood", "services/*", "tools/sh", "tools/bloodctl", "tools/net", "examples/*", "benchmarks/*", "tests/programs/*"] }
+Workspace { members: ["kernel", "sdk/blood", "services/*", "tools/sh", "tools/bloodctl", "tools/net", "tools/hash", "examples/*", "benchmarks/*", "tests/programs/*"] }

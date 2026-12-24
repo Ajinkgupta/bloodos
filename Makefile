@@ -7,7 +7,7 @@ MKISO := tools/image-builder/mkiso.sh
 ARCH := kernel/arch/x86_64
 RT := sdk/runtime/start.S sdk/runtime/rt.c
 
-PROGRAMS := init netd sh bloodctl net worker bench hello spin attack netprobe
+PROGRAMS := init netd sh bloodctl net hash worker bench hello spin attack netprobe heap
 BINS := $(PROGRAMS:%=build/%)
 FILES := $(foreach p,$(PROGRAMS),build/$(p)=/system/bin/$(p))
 SDK := $(wildcard sdk/blood/*.blood sdk/runtime/*) tools/image-builder/bloodc.py
@@ -54,7 +54,7 @@ web: image build/disk.img
 
 test: check unit boot-test
 check: ; $(BLOOD) check
-unit: ; set -e; for p in kernel netd net sh bloodctl worker; do $(BLOOD) test $$p; done
+unit: ; set -e; for p in kernel netd net tools/hash sh bloodctl worker; do $(BLOOD) test $$p; done
 boot-test: image build/test-panic.iso build/test-trap.iso
 	python3 tests/boot/boot_test.py
 benchmark: image

@@ -1,0 +1,8 @@
+namespace hash
+
+test "published digests" {
+    assert digest("sha256", std.bytes.of_str("abc")) == .Some("ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert digest("sha256", []) == .Some("e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert digest("blake3", []) == .Some("af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262")
+    assert digest("md4", []).is_none()
+}

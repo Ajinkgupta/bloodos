@@ -1,0 +1,58 @@
+namespace hash
+
+/// Lower-case hexadecimal.
+pub fn hex(b: [u8]) -> str {
+    let digits: [str; 16] = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "a", "b", "c", "d", "e", "f"]
+    let out = ""
+    for i in 0..b.len() {
+        out.push(digits[(b[i] >> 4).to_u64()])
+        out.push(digits[(b[i] & 15).to_u64()])
+    }
+    out
+}
+
+pub fn digest(kind: str, data: [u8]) -> Option<str> {
+    match kind {
+        "sha256" => .Some(hex(std.crypto.sha256(data)))
+        "blake3" => .Some(hex(std.hash.blake3(data)))
+        _ => .None
+    }
+}
+
+priv fn speed() -> u64 needs { bloodos.Sys } {
+    let data: Vec<u8> = Vec.filled<u8>(1 << 20, 7)
+    for kind in ["sha256", "blake3"] {
+        let start = bloodos.Sys.clock()
+        let n: u64 = 0
+        while bloodos.Sys.clock() - start < 1000 {
+            let _ = digest(kind, data)
+            n += 1
+        }
+        bloodos.println("$kind ${n * 1000 / (bloodos.Sys.clock() - start)} MiB/s")
+    }
+    0
+}
+
+priv fn run(a: Vec<str>) -> u64 needs { bloodos.Sys } {
+    if a.len() == 1 && a[0] == "speed" { return speed() }
+    if a.len() < 2 || digest(a[0], []).is_none() {
+        bloodos.println("hash sha256|blake3 FILE... | hash speed")
+        return 2
+    }
+    let code: u64 = 0
+    for i in 1..a.len() {
+        let path = if a[i].starts_with("/") { a[i].clone() } else { "/${a[i]}" }
+        match bloodos.read_file(path) {
+            .Ok(d) => bloodos.println("${digest(a[0], d) ?? ""}  $path")
+            .Err(e) => {
+                bloodos.println("$path: ${bloodos.error_text(e)}")
+                code = 1
+            }
+        }
+    }
+    code
+}
+
+pub fn main() {
+    provide { bloodos.Sys } { bloodos.Sys.exit(run(bloodos.args())) }
+}

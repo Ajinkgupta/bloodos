@@ -1,0 +1,7 @@
+Package {
+    name: "hash"
+    entry: "hash.main"
+    caps: []
+    deps: [Dep { name: "bloodos", allow_ffi: true, caps: [] }]
+    
+}

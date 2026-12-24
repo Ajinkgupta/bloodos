@@ -132,20 +132,41 @@ void *realloc(void *p, size_t n) {
 }
 size_t malloc_usable_size(void *p) { return p ? room(p) : 0; }
 
-/* Anonymous mappings come from the heap; there are no files or protections behind them. */
+/* Anonymous mappings are page ranges without a header, taken from the free list or the kernel.
+ * munmap may give back any part of one: Blood's allocator maps too much and trims both ends. */
 static int err;
 char *environ_none[1];
 char **environ = environ_none;
 int *__errno_location(void) { return &err; }
 void *mmap(void *a, size_t n, int prot, int flags, int fd, long off) {
     (void)a; (void)prot; (void)flags; (void)off;
-    void *p = 0;
-    if (fd >= 0 || posix_memalign(&p, 4096, n)) { err = 12; return (void *)-1; }
-    return memset(p, 0, n);
+    if (fd >= 0 || n == 0 || n > (1u << 30)) { err = 12; return (void *)-1; }
+    n = (n + 4095) & ~(size_t)4095;
+    for (block **p = &free_list; *p; p = &(*p)->next) {
+        block *b = *p;
+        uintptr_t start = (uintptr_t)b, end = start + b->size, at = (start + 4095) & ~(uintptr_t)4095;
+        if (at != start && at - start < 32) at += 4096;
+        if (at + n > end || (at + n < end && end - at - n < 32)) continue;
+        *p = b->next;
+        if (at + n < end) { block *t = (block *)(at + n); t->size = end - at - n; give(t); }
+        if (at > start) { b->size = at - start; give(b); }
+        return memset((void *)at, 0, n);
+    }
+    int64_t at = sys_mem(n / 4096);
+    if (at < 0) { err = 12; return (void *)-1; }
+    return (void *)at;
 }
-int munmap(void *a, size_t n) { (void)n; free(a); return 0; }
+int munmap(void *a, size_t n) {
+    n = (n + 4095) & ~(size_t)4095;
+    if ((uintptr_t)a & 4095) { err = 22; return -1; }
+    if (n) { ((block *)a)->size = n; give(a); }
+    return 0;
+}
 int mprotect(void *a, size_t n, int p) { (void)a; (void)n; (void)p; return 0; }
-int madvise(void *a, size_t n, int p) { (void)a; (void)n; (void)p; return 0; }
+int madvise(void *a, size_t n, int p) {
+    if (p == 4) memset(a, 0, n); /* MADV_DONTNEED promises zeros afterwards */
+    return 0;
+}
 int getpagesize(void) { return 4096; }
 int getpid(void) { return (int)sys_getpid(); }
 int getppid(void) { return 1; }
@@ -198,4 +219,9 @@ TRAP(change_under_view, "changed under a view")
 TRAP(deadlock, "deadlock")
 TRAP(overflow_among, "integer overflow")
 void __blood_blame(const char *side, const char *fn, int32_t id) { (void)side; (void)fn; (void)id; }
-_Noreturn void __blood_rt_trap(uint8_t kind, uint64_t site) { (void)kind; (void)site; die("runtime trap", 0); }
+_Noreturn void __blood_rt_trap(uint8_t kind, uint64_t site) {
+    (void)site;
+    char what[] = "runtime trap 000";
+    what[13] = '0' + kind / 100; what[14] = '0' + kind / 10 % 10; what[15] = '0' + kind % 10;
+    die(what, 0);
+}

@@ -1,0 +1,28 @@
+namespace heap
+
+/// Holds buffers from 1 byte to 1.5 MiB, replaces them in a random order and checks that nobody
+/// else wrote into one. Overlapping blocks show up as a changed byte or an allocator trap.
+pub fn main() {
+    provide { bloodos.Sys } {
+        let slots: Vec<Vec<u8>> = []
+        for _ in 0..24u64 { slots.push([]) }
+        let x: u64 = 88172645463325252
+        for round in 0..1500u64 {
+            x = x ^ (x << 13)
+            x = x ^ (x >> 7)
+            x = x ^ (x << 17)
+            let i = x % 24
+            let tag = (i * 7 + 1).to_u8()
+            for at in 0..slots[i].len() {
+                if slots[i][at] != tag {
+                    bloodos.println("heap: buffer $i changed in round $round")
+                    bloodos.Sys.exit(1)
+                }
+            }
+            let kind = (x >> 20) % 16
+            let size = (x >> 30) % if kind == 0 { 1_500_000 } else if kind < 5 { 70_000 } else { 600 }
+            slots[i] = Vec.filled<u8>(size + 1, tag)
+        }
+        bloodos.println("heap: ok")
+    }
+}
