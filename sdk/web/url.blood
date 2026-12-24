@@ -1,0 +1,96 @@
+namespace web
+
+pub struct Url { pub secure: bool, pub host: str, pub port: u64, pub path: str }
+
+/// "host:port", the form network allowlists use.
+pub fn Url.target(u: Url) -> str { "${u.host}:${u.port}" }
+
+/// The Host header: the port is left out when it is the usual one.
+pub fn Url.authority(u: Url) -> str {
+    if u.port == (if u.secure { 443 } else { 80 }) { u.host.clone() } else { u.target() }
+}
+pub fn Url.show(u: Url) -> str { "${if u.secure { "https" } else { "http" }}://${u.authority()}${u.path}" }
+
+priv fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    std.text.from_utf8_lossy(out)
+}
+
+/// An absolute http or https address, without its #fragment. User names in addresses are refused.
+pub fn parse_url(s: str) -> Option<Url> {
+    let at = s.find("://") ?? 0
+    if at == 0 { return .None }
+    let scheme = lower(s[0..at])
+    let secure = scheme == "https"
+    if !secure && scheme != "http" { return .None }
+    // The address goes into a request line: nothing that could end it early.
+    for i in 0..s.len() {
+        if s.byte(i) <= ' ' || s.byte(i) >= 127 { return .None }
+    }
+    let rest = s[at + 3..s.len()]
+    let cut = rest.find("#") ?? rest.len()
+    rest = rest[0..cut]
+    let end = rest.len()
+    for i in 0..rest.len() {
+        if end == rest.len() && (rest.byte(i) == '/' || rest.byte(i) == '?') { end = i }
+    }
+    let host = lower(rest[0..end])
+    let port: u64 = if secure { 443 } else { 80 }
+    let c = host.find(":") ?? 0
+    if c > 0 {
+        port = std.num.parse_u64(host[c + 1..host.len()]) ?? 0
+        host = host[0..c].clone()
+    }
+    if host.len() == 0 || host.contains("@") || port == 0 || port > 65535 { return .None }
+    let path = if end == rest.len() { "/" } else if rest.byte(end) == '?' { "/${rest[end..rest.len()]}" } else { rest[end..rest.len()].clone() }
+    .Some(Url { secure, host, port, path })
+}
+
+/// `link` as found on the page at `base`. `.None` for mailto:, javascript: and the like.
+pub fn join(base: Url, link: str) -> Option<Url> {
+    let l = link.trim()
+    if l.contains("://") { return parse_url(l) }
+    if l.starts_with("//") { return parse_url("${if base.secure { "https" } else { "http" }}:$l") }
+    let stop = l.len()
+    for i in 0..l.len() {
+        let c = l.byte(i)
+        if c == ':' { return .None }
+        if c == '/' || c == '?' || c == '#' {
+            stop = i
+            break
+        }
+    }
+    let q = base.path.find("?") ?? base.path.len()
+    let file = base.path[0..q]
+    let whole = if l.len() == 0 || l.starts_with("#") { base.path.clone() }
+        else if l.starts_with("/") { l.clone() }
+        else if l.starts_with("?") { "$file$l" }
+        else {
+            let slash: u64 = 0
+            for i in 0..file.len() { if file.byte(i) == '/' { slash = i } }
+            "${file[0..slash + 1]}$l"
+        }
+    parse_url("${if base.secure { "https" } else { "http" }}://${base.target()}${clean(whole)}")
+}
+
+/// Resolve "." and ".." in the part before the query.
+priv fn clean(path: str) -> str {
+    let q = path.find("?") ?? path.len()
+    let parts: Vec<str> = []
+    let dir = false
+    let before = path[0..q].clone()
+    for p in before.split("/") {
+        dir = p == "." || p == ".."
+        if p == ".." {
+            if parts.len() > 1 { parts.truncate(parts.len() - 1) }
+        } else if p != "." { parts.push(p.clone()) }
+    }
+    if dir { parts.push("") }
+    let out = std.text.join(parts, "/")
+    if !out.starts_with("/") { out = "/$out" }
+    "$out${path[q..path.len()]}"
+}

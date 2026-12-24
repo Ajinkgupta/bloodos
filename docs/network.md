@@ -42,9 +42,20 @@ Requests to service 1 are `operation, connection, argument, tag` (u64 each), the
 
 Errors beyond the system call ones: -10 reset, -11 refused or no answer, -12 no such name, -13 network down.
 
+## https (experimental)
+
+`sdk/web` fetches pages over http and https for `net get` and `scrape`. TLS is Blood's own library,
+which its authors call pre-alpha, unaudited and not for production. **Do not send passwords or keys through it.**
+Certificates are always checked: name, dates and a path to a Mozilla root in `/system/etc/ca.pem`.
+Only TLS 1.3 is spoken, so older servers are unreachable. Revocation is not checked. Without a hardware
+random number generator, https is refused. Answers without a proper ending are errors.
+
+`scrape text|links URL` and `scrape crawl URL PAGES DIR` turn pages into text. They obey robots.txt, wait at
+least a second between pages when crawling, stay on one site, and call themselves `BloodOS`. Scripts
+are not run, so a site that builds its pages in the browser yields little, and there is no login support.
+
 ## Limits
 
-- No TLS, so no `https`. Blood's own TLS library calls itself pre-alpha and unaudited.
 - IPv4 only. No IP fragments, UDP sockets or TCP extensions beyond segment size.
 - TCP drops segments that arrive out of order and waits for them again, which is slow on lossy links.
 - 24 connections, 8 per process. A process with `net` can flood the service's mailbox and slow others.

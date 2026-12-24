@@ -1,7 +1,9 @@
 Package {
     name: "net"
     entry: "net.main"
-    caps: []
-    deps: [Dep { name: "bloodos", allow_ffi: true, caps: [] }]
-    
+    caps: [.Fs]
+    deps: [
+        Dep { name: "bloodos", allow_ffi: true, caps: [] }
+        Dep { name: "web", allow_ffi: true, caps: [.Fs] }
+    ]
 }

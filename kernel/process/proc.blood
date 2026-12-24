@@ -11,7 +11,7 @@ pub const BLOCK_RECV: u64 = 5
 pub const ZOMBIE: u64 = 6
 pub const BLOCK_EVENT: u64 = 7
 
-pub const STACK_PAGES: u64 = 32
+pub const STACK_PAGES: u64 = 64
 pub const HEAP_BASE: u64 = 0x10_0000_0000
 pub const MAIL_SLOTS: u64 = 8
 /// Longest message. A mail page holds: sequence (0 = empty), length, sender, data.

@@ -1,0 +1,31 @@
+namespace scrape
+
+test "a page becomes text and links" {
+    let d = read_html(std.bytes.of_str("<!doctype html><html><head><title>A &amp; B</title><style>p{x}</style></head><body><h1>Hi  there</h1><p>one<b>two</b> &#x41;&lt;\n three<script>if (a<b) '</p>'</script><ul><li>x</ul><a class=c href='/a?x=1&amp;y=2'>go</a><!-- <a href=/no> --><A HREF=b.html>B</A> 1 < 2"))
+    assert d.title == "A & B"
+    assert d.text == "Hi there\nonetwo A< three\n- x\ngoB 1 < 2\n"
+    assert d.links == ["/a?x=1&y=2", "b.html"]
+}
+
+test "pages cannot send terminal control codes" {
+    let d = read_html(std.bytes.of_str("a\x1b[2J&#27;[31mb&#155;"))
+    for i in 0..d.text.len() { assert d.text.byte(i) >= 32 || d.text.byte(i) == 10 }
+}
+
+test "broken markup never crashes the reader" (seed: u64, mut t: std.Tape) {
+    let parts: [str; 14] = ["<", ">", "&", "&#", "x;", "<a href=", "\"", "'", "<!--", "-->", "<script", "</", "title>", " a=b"]
+    let s = ""
+    for _ in 0..t.pick(60) { s.push(parts[t.pick(14)]) }
+    let d = read_html(std.bytes.of_str(s))
+    assert d.text.len() <= s.len() * 4 + 1
+}
+
+test "robots.txt" {
+    let r = parse_robots("User-agent: other\nDisallow: /\n\nUser-agent: *\nCrawl-delay: 2\nDisallow: /private\nAllow: /private/ok # yes\nDisallow: /*.pdf$\nDisallow:\n")
+    assert r.delay_ms == 2000
+    for good in ["/", "/public", "/private/ok/1", "/a.pdf?x"] { assert r.allows(good) }
+    for bad in ["/private", "/private/x", "/private2", "/d/a.pdf"] { assert !r.allows(bad) }
+    let ours = parse_robots("User-agent: *\nDisallow:\n\nUser-agent: a\nUser-agent: BloodOS\nDisallow: /\n")
+    assert !ours.allows("/x")
+    assert parse_robots("").allows("/x")
+}

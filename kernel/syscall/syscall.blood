@@ -184,9 +184,11 @@ priv fn Kernel.sys_mem(mut k: Kernel, i: u64, pages: u64) -> u64 needs { Hal, st
 priv fn Kernel.sys_file_read(k: Kernel, i: u64, ptr: u64, n: u64, off: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
     let path = k.text_arg(i, ptr, n)
     let p = k.procs[i]
-    if !may_access(p.caps, p.ws, path, CAP_FS_READ) { return E_PERM }
+    // /system/etc is public: read-only boot files such as the root certificates.
+    let public = p.caps & CAP_FS_READ != 0 && path_ok(path) && path_within(path, Text.of("/system/etc"))
+    if !public && !may_access(p.caps, p.ws, path, CAP_FS_READ) { return E_PERM }
     let f = k.file_find(path)
-    if f >= MAX_FILES { return E_NOENT }
+    if f >= MAX_FILES || (public && !k.files[f].ro) { return E_NOENT }
     let size = k.files[f].size
     if off >= size { return 0 }
     let take = std.num.min(std.num.min(len, size - off), PAGE)

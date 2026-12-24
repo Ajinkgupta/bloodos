@@ -1,0 +1,46 @@
+namespace web
+
+priv fn shown(s: str) -> str { match parse_url(s) { .Some(u) => u.show(), .None => "no" } }
+priv fn joined(base: str, l: str) -> str {
+    let .Some(b) = parse_url(base) else { return "bad base" }
+    match join(b, l) { .Some(u) => u.show(), .None => "no" }
+}
+
+test "addresses" {
+    assert shown("HTTP://Example.COM") == "http://example.com/"
+    assert shown("https://a:443/x?y#z") == "https://a/x?y"
+    assert shown("https://a:8443?q") == "https://a:8443/?q"
+    for bad in ["a.com", "ftp://a/", "http://", "http://u:p@a/", "http://a:0/", "http://a/b c", "http://a/\r\nX:1", "://a"] { assert shown(bad) == "no" }
+}
+
+test "links are resolved against their page" {
+    let b = "https://a.com/x/y.html?q=1"
+    assert joined(b, "z.html") == "https://a.com/x/z.html"
+    assert joined(b, "../z") == "https://a.com/z"
+    assert joined(b, "../../../z/./") == "https://a.com/z/"
+    assert joined(b, "/r?s=/../t") == "https://a.com/r?s=/../t"
+    assert joined(b, "?n=2") == "https://a.com/x/y.html?n=2"
+    assert joined(b, "//b.com/c") == "https://b.com/c"
+    assert joined(b, "#top") == "https://a.com/x/y.html?q=1"
+    assert joined(b, "http://b.com") == "http://b.com/"
+    for bad in ["mailto:a@b.c", "javascript:x()", "tel:1"] { assert joined(b, bad) == "no" }
+}
+
+priv fn ok(s: str, clean: bool) -> str {
+    match parse_answer(Url { secure: true, host: "a", port: 443, path: "/" }, std.bytes.of_str(s), clean) {
+        .Ok(p) => std.text.from_utf8_lossy(p.body)
+        .Err(e) => "! $e"
+    }
+}
+
+test "answers must be complete" {
+    assert ok("HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabc", false) == "abc"
+    assert ok("HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nabc", true) == "! answer cut short"
+    assert ok("HTTP/1.1 200 OK\r\n\r\nabc", true) == "abc"
+    assert ok("HTTP/1.1 200 OK\r\n\r\nabc", false) == "! answer cut short"
+    assert ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: Chunked\r\n\r\n3\r\nabc\r\nA;x=1\r\n0123456789\r\n0\r\n\r\n", false) == "abc0123456789"
+    for bad in ["3\r\nabc\r\n", "ffffffffffffffff\r\n", "zz", "", "4\r\nab"] {
+        assert ok("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n$bad", true) == "! answer cut short"
+    }
+    assert ok("nonsense", true) == "! not an HTTP answer"
+}

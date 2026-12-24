@@ -1,0 +1,140 @@
+namespace scrape
+
+priv fn say(s: str) needs { bloodos.Sys } { bloodos.println(s) }
+
+/// The site's robots.txt. A missing file allows everything; a server error allows nothing.
+priv fn rules_for(u: web.Url) -> Rules needs { bloodos.Sys } {
+    let at = "${if u.secure { "https" } else { "http" }}://${u.target()}/robots.txt"
+    match web.fetch(at) {
+        .Ok(p) => {
+            if p.status == 200 { return parse_robots(std.text.from_utf8_lossy(p.body)) }
+            if p.status >= 400 && p.status < 500 { return Rules {} }
+        }
+        .Err(e) => say("robots.txt: $e")
+    }
+    Rules { deny: ["/"] }
+}
+
+/// One allowed page, or `.None` after saying why not.
+priv fn load(address: str, rules: Rules) -> Option<web.Page> needs { bloodos.Sys } {
+    let .Some(u) = web.parse_url(address) else {
+        say("not an http or https address: $address")
+        return .None
+    }
+    if !rules.allows(u.path) {
+        say("${u.show()}: the site's robots.txt does not allow this")
+        return .None
+    }
+    match web.fetch(address) {
+        .Err(e) => {
+            say(e)
+            .None
+        }
+        .Ok(p) => {
+            if p.status != 200 {
+                say("${p.url.show()}: status ${p.status}")
+                return .None
+            }
+            // A redirect may lead to another site or a page the rules exclude.
+            let other = p.url.target() != u.target()
+            if (other && !rules_for(p.url).allows(p.url.path)) || (!other && !rules.allows(p.url.path)) {
+                say("${p.url.show()}: the site's robots.txt does not allow this")
+                return .None
+            }
+            .Some(p)
+        }
+    }
+}
+
+/// Absolute addresses of the links on a page, each once.
+priv fn targets(p: web.Page, d: Doc) -> Vec<web.Url> {
+    let out: Vec<web.Url> = []
+    for l in d.links {
+        if web.join(p.url, l) is .Some(u) {
+            let known = false
+            for o in out { if o.show() == u.show() { known = true } }
+            if !known && out.len() < 500 { out.push(u) }
+        }
+    }
+    out
+}
+
+priv fn show(kind: str, address: str, file: str) -> u64 needs { bloodos.Sys } {
+    let .Some(u) = web.parse_url(address) else {
+        say("not an http or https address: $address")
+        return 1
+    }
+    let .Some(p) = load(address, rules_for(u)) else { return 1 }
+    let d = read_html(p.body)
+    let out = ""
+    if kind == "links" {
+        for t in targets(p, d) { out.push("${t.show()}\n") }
+    } else { out = "${d.title}\n${p.url.show()}\n\n${d.text}" }
+    if file.len() == 0 {
+        bloodos.print(out)
+        return 0
+    }
+    let r = bloodos.write_file(file, std.bytes.of_str(out))
+    if r < 0 {
+        say("$file: ${bloodos.error_text(r)}")
+        return 1
+    }
+    say("saved ${out.len()} bytes to $file")
+    0
+}
+
+/// Pages of one site, breadth first, at least a second apart. Text goes to DIR/1.txt, DIR/2.txt, ...
+priv fn crawl(address: str, limit: u64, dir: str) -> u64 needs { bloodos.Sys } {
+    let .Some(first) = web.parse_url(address) else {
+        say("not an http or https address: $address")
+        return 1
+    }
+    let rules = rules_for(first)
+    let site = first.target()
+    let seen: Vec<str> = [first.show()]
+    let at: u64 = 0
+    let saved: u64 = 0
+    while at < seen.len() && saved < limit {
+        if at > 0 { let _ = bloodos.Sys.sleep(std.num.max(rules.delay_ms, 1000)) }
+        let here = seen[at].clone()
+        at += 1
+        if load(here, rules) is .Some(p) {
+            let d = read_html(p.body)
+            saved += 1
+            let file = "$dir/$saved.txt"
+            let r = bloodos.write_file(file, std.bytes.of_str("${d.title}\n${p.url.show()}\n\n${d.text}"))
+            if r < 0 {
+                say("$file: ${bloodos.error_text(r)}")
+                return 1
+            }
+            say("$file  ${p.url.show()}")
+            for t in targets(p, d) {
+                let s = t.show()
+                let known = t.target() != site
+                for o in seen { if o == s { known = true } }
+                if !known && seen.len() < 1000 { seen.push(s) }
+            }
+        }
+    }
+    say("$saved pages")
+    0
+}
+
+priv fn full(a: str) -> str { if a.starts_with("/") { a.clone() } else { "/$a" } }
+
+priv fn run(a: Vec<str>) -> u64 needs { bloodos.Sys } {
+    if a.len() >= 2 && a.len() <= 3 && (a[0] == "text" || a[0] == "links") {
+        return show(a[0], a[1], if a.len() == 3 { full(a[2]) } else { "" })
+    }
+    if a.len() == 4 && a[0] == "crawl" {
+        let n = std.num.parse_u64(a[2]) ?? 0
+        if n >= 1 && n <= 50 { return crawl(a[1], n, full(a[3])) }
+    }
+    say("scrape text|links URL [FILE]")
+    say("scrape crawl URL PAGES(1-50) DIR   pages of one site, as text")
+    2
+}
+
+pub fn main() {
+    provide { bloodos.Sys } { bloodos.Sys.exit(run(bloodos.args())) }
+}

@@ -1,0 +1,185 @@
+namespace scrape
+
+pub struct Doc { pub title: str = "", pub text: str = "", pub links: Vec<str> = [] }
+
+priv fn low(c: u8) -> u8 { if c >= 'A' && c <= 'Z' { c + 32 } else { c } }
+priv fn space(c: u8) -> bool { c == ' ' || (c >= 9 && c <= 13) }
+
+/// Whether `b` has the lower-case `word` at `at`, ignoring case.
+priv fn has(b: [u8], at: u64, word: str) -> bool {
+    if at + word.len() > b.len() { return false }
+    for i in 0..word.len() {
+        if low(b[at + i]) != word.byte(i) { return false }
+    }
+    true
+}
+
+/// Text being built: runs of white space become one space, and lines never start with one.
+struct Out { b: Vec<u8> = [], gap: bool = false }
+
+priv fn Out.byte(mut o: Out, c: u8) {
+    if space(c) {
+        o.gap = true
+        return
+    }
+    if o.gap && o.b.len() > 0 && o.b[o.b.len() - 1] != 10 { o.b.push(32) }
+    o.gap = false
+    // Nothing a page says may control the terminal it is shown on.
+    if c >= 32 && c != 127 { o.b.push(c) }
+}
+
+priv fn Out.line(mut o: Out) {
+    o.gap = false
+    if o.b.len() > 0 && o.b[o.b.len() - 1] != 10 { o.b.push(10) }
+}
+
+/// Decode an entity at `at`, which holds '&'. Returns the bytes used; 0 when it is not one.
+priv fn entity(b: [u8], at: u64, mut o: Out) -> u64 {
+    let end = at + 1
+    while end < b.len() && end < at + 10 && b[end] != ';' && !space(b[end]) { end += 1 }
+    if end >= b.len() || b[end] != ';' { return 0 }
+    let name = std.text.from_utf8_lossy(b[at + 1..end])
+    let code: u64 = match name {
+        "amp" => 38
+        "lt" => 60
+        "gt" => 62
+        "quot" => 34
+        "apos" => 39
+        "nbsp" => 32
+        "copy" => 169
+        "ndash" => 8211
+        "mdash" => 8212
+        "lsquo" => 8216
+        "rsquo" => 8217
+        "ldquo" => 8220
+        "rdquo" => 8221
+        "hellip" => 8230
+        _ => number(name)
+    }
+    if code == 0 || (code >= 127 && code < 160) || code > 0x10ffff || (code >= 0xd800 && code < 0xe000) { return 0 }
+    if code < 128 { o.byte(code.to_u8()) } else if code < 0x800 {
+        o.byte((192 | code >> 6).to_u8())
+        o.byte((128 | code & 63).to_u8())
+    } else if code < 0x10000 {
+        o.byte((224 | code >> 12).to_u8())
+        o.byte((128 | code >> 6 & 63).to_u8())
+        o.byte((128 | code & 63).to_u8())
+    } else {
+        o.byte((240 | code >> 18).to_u8())
+        o.byte((128 | code >> 12 & 63).to_u8())
+        o.byte((128 | code >> 6 & 63).to_u8())
+        o.byte((128 | code & 63).to_u8())
+    }
+    end + 1 - at
+}
+
+/// "#123" or "#x1f"; 0 for anything else.
+priv fn number(s: str) -> u64 {
+    if s.len() < 2 || s.byte(0) != '#' { return 0 }
+    let hex = low(s.byte(1)) == 'x'
+    let v: u64 = 0
+    for i in (if hex { 2u64 } else { 1u64 })..s.len() {
+        let c = low(s.byte(i))
+        let d: u64 = if c >= '0' && c <= '9' { (c - '0').to_u64() } else if hex && c >= 'a' && c <= 'f' { (c - 'a').to_u64() + 10 } else { return 0 }
+        v = v * (if hex { 16 } else { 10 }) + d
+    }
+    v
+}
+
+/// Value of attribute `name` in the tag text b[from..to].
+priv fn attribute(b: [u8], from: u64, to: u64, name: str) -> Option<str> {
+    let i = from
+    while i < to {
+        while i < to && (space(b[i]) || b[i] == '/') { i += 1 }
+        let start = i
+        while i < to && b[i] != '=' && !space(b[i]) && b[i] != '/' { i += 1 }
+        let hit = i - start == name.len() && has(b, start, name)
+        while i < to && space(b[i]) { i += 1 }
+        if i < to && b[i] == '=' {
+            i += 1
+            while i < to && space(b[i]) { i += 1 }
+            let quote = if i < to && (b[i] == '"' || b[i] == '\'') { b[i] } else { 0 }
+            if quote != 0 { i += 1 }
+            let v = Out {}
+            while i < to && (if quote != 0 { b[i] != quote } else { !space(b[i]) }) {
+                let used = if b[i] == '&' { entity(b, i, mut v) } else { 0 }
+                if used > 0 { i += used } else {
+                    v.byte(b[i])
+                    i += 1
+                }
+            }
+            i += 1
+            if hit { return .Some(std.text.from_utf8_lossy(v.b)) }
+        } else if i == start { i += 1 }
+    }
+    .None
+}
+
+/// Visible text, title and link targets. Tolerant of broken markup; scripts are never run.
+pub fn read_html(b: [u8]) -> Doc {
+    let text = Out {}
+    let title = Out {}
+    let in_title = false
+    let links: Vec<str> = []
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '<' {
+            let used = if b[i] != '&' { 0 } else if in_title { entity(b, i, mut title) } else { entity(b, i, mut text) }
+            if used > 0 { i += used } else {
+                if in_title { title.byte(b[i]) } else { text.byte(b[i]) }
+                i += 1
+            }
+            continue
+        }
+        if has(b, i, "<!--") {
+            i += 4
+            while i < b.len() && !has(b, i, "-->") { i += 1 }
+            i += 3
+            continue
+        }
+        let close = i + 1 < b.len() && b[i + 1] == '/'
+        let start = if close { i + 2 } else { i + 1 }
+        let end = start
+        while end < b.len() && ((low(b[end]) >= 'a' && low(b[end]) <= 'z') || (b[end] >= '0' && b[end] <= '9')) { end += 1 }
+        if end == start && !(start < b.len() && (b[start] == '!' || b[start] == '?')) {
+            // A lone "<" is text.
+            text.byte('<')
+            i += 1
+            continue
+        }
+        let name = tag_name(b[start..end])
+        // The tag ends at ">" outside quotes.
+        let to = end
+        let quote: u8 = 0
+        while to < b.len() && (quote != 0 || b[to] != '>') {
+            if quote != 0 { if b[to] == quote { quote = 0 } } else if (b[to] == '"' || b[to] == '\'') && to > 0 && b[to - 1] == '=' { quote = b[to] }
+            to += 1
+        }
+        i = to + 1
+        if name == "title" { in_title = !close }
+        if !close && name == "a" {
+            if attribute(b, end, to, "href") is .Some(h) { if h.len() > 0 { links.push(h) } }
+        }
+        if !close && (name == "script" || name == "style" || name == "noscript" || name == "svg" || name == "template" || name == "textarea") {
+            let stop = "</$name"
+            while i < b.len() && !has(b, i, stop) { i += 1 }
+        }
+        match name {
+            "p" | "div" | "br" | "li" | "ul" | "ol" | "tr" | "table" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "section" | "article" | "header" | "footer" | "nav" | "main" | "pre" | "blockquote" | "hr" | "dt" | "dd" | "form" | "option" | "body" => text.line()
+            "td" | "th" => text.byte(32)
+            _ => {}
+        }
+        if !close && name == "li" {
+            text.byte('-')
+            text.byte(32)
+        }
+    }
+    text.line()
+    Doc { title: std.text.from_utf8_lossy(title.b), text: std.text.from_utf8_lossy(text.b), links }
+}
+
+priv fn tag_name(b: [u8]) -> str {
+    let v: Vec<u8> = []
+    for i in 0..std.num.min(b.len(), 12) { v.push(low(b[i])) }
+    std.text.from_utf8_lossy(v)
+}

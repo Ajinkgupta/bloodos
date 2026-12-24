@@ -1,0 +1,225 @@
+namespace web
+
+// HTTP over TCP or TLS. TLS is Blood's own library, which its authors call unaudited and not for
+// production: do not send secrets through it. Certificates are always checked; there is no way
+// to turn that off.
+
+pub struct Page { pub url: Url, pub status: u64, pub head: str, pub body: Vec<u8> }
+
+/// Longest answer accepted.
+pub const LIMIT: u64 = 4_000_000
+priv const WAIT: u64 = 20_000
+
+priv fn first_line(s: str) -> str {
+    for l in s.lines() { return l.clone() }
+    ""
+}
+
+/// Value of a header, by lower-case name.
+pub fn header(head: str, name: str) -> Option<str> {
+    for l in head.lines() {
+        let at = l.find(":") ?? 0
+        if at > 0 && lower(l[0..at]) == name { return .Some(l[at + 1..l.len()].trim().clone()) }
+    }
+    .None
+}
+
+priv fn head_end(b: [u8]) -> Option<u64> {
+    for i in 3..b.len() {
+        if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) }
+    }
+    .None
+}
+
+/// Undo chunked encoding. `.None` when the last chunk is missing: the answer was cut short.
+pub fn unchunk(b: [u8]) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    while at < b.len() {
+        let n: u64 = 0
+        let digits: u64 = 0
+        while at < b.len() && hex_value(b[at]) < 16 {
+            if digits >= 8 { return .None }
+            n = n * 16 + hex_value(b[at])
+            digits += 1
+            at += 1
+        }
+        if digits == 0 { return .None }
+        while at < b.len() && b[at] != 10 { at += 1 }
+        at += 1
+        if n == 0 { return .Some(out) }
+        if at + n + 2 > b.len() { return .None }
+        for i in at..at + n { out.push(b[i]) }
+        at += n + 2
+    }
+    .None
+}
+
+priv fn hex_value(c: u8) -> u64 {
+    if c >= '0' && c <= '9' { return (c - '0').to_u64() }
+    if c >= 'a' && c <= 'f' { return (c - 'a').to_u64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 'A').to_u64() + 10 }
+    16
+}
+
+/// Split and check a complete answer. `clean` says the other side ended the stream properly.
+pub fn parse_answer(url: Url, raw: [u8], clean: bool) -> Result<Page, str> {
+    let .Some(at) = head_end(raw) else { return .Err("not an HTTP answer") }
+    let head = std.text.from_utf8_lossy(raw[0..at])
+    let w = bloodos.words(first_line(head))
+    if w.len() < 2 || !w[0].starts_with("HTTP/1.") { return .Err("not an HTTP answer") }
+    let status = std.num.parse_u64(w[1]) ?? 0
+    let rest = raw[at..raw.len()]
+    let coding = lower(header(head, "transfer-encoding") ?? "")
+    if coding == "chunked" {
+        let .Some(body) = unchunk(rest) else { return .Err("answer cut short") }
+        return .Ok(Page { url: url.clone(), status, head, body })
+    }
+    if coding != "" { return .Err("unsupported transfer encoding") }
+    if header(head, "content-length") is .Some(v) {
+        let want = std.num.parse_u64(v) ?? std.u64.MAX
+        if want > rest.len() { return .Err("answer cut short") }
+        return .Ok(Page { url: url.clone(), status, head, body: rest[0..want].to_vec() })
+    }
+    if !clean { return .Err("answer cut short") }
+    .Ok(Page { url: url.clone(), status, head, body: rest.to_vec() })
+}
+
+/// Fetch one address without following redirects.
+pub fn get(url: Url) -> Result<Page, str> needs { bloodos.Sys } {
+    let c = bloodos.net_connect(url.target(), 10_000)
+    if c < 0 { return .Err(bloodos.error_text(c)) }
+    let ask = "GET ${url.path} HTTP/1.1\r\nHost: ${url.authority()}\r\nUser-Agent: BloodOS\r\nAccept: */*\r\nAccept-Encoding: identity\r\nConnection: close\r\n\r\n"
+    let raw = std.bytes.Bytes.new()
+    let r = if url.secure { over_tls(c, url.host, ask, mut raw) } else { over_tcp(c, ask, mut raw) }
+    let _ = bloodos.net_close(c)
+    match r {
+        .Err(e) => .Err(e)
+        .Ok(clean) => parse_answer(url, raw, clean)
+    }
+}
+
+/// Fetch, following up to five redirects. Never from https to http.
+pub fn fetch(address: str) -> Result<Page, str> needs { bloodos.Sys } {
+    let .Some(url) = parse_url(address) else { return .Err("not an http or https address") }
+    for _ in 0..6u64 {
+        let p = match get(url) {
+            .Err(e) => return .Err("${url.target()}: $e")
+            .Ok(v) => v
+        }
+        let moved = p.status == 301 || p.status == 302 || p.status == 303 || p.status == 307 || p.status == 308
+        if !moved { return .Ok(p) }
+        let .Some(to) = header(p.head, "location") else { return .Ok(p) }
+        let .Some(next) = join(p.url, to) else { return .Err("redirect to something else than http") }
+        if p.url.secure && !next.secure { return .Err("redirect from https to http refused") }
+        url = next
+    }
+    .Err("too many redirects")
+}
+
+priv fn over_tcp(c: i64, ask: str, mut raw: std.bytes.Bytes) -> Result<bool, str> needs { bloodos.Sys } {
+    let s = bloodos.net_send(c, std.bytes.of_str(ask))
+    if s < 0 { return .Err(bloodos.error_text(s)) }
+    while true {
+        let r = bloodos.net_recv(c, WAIT)
+        if r.status < 0 { return .Err(bloodos.error_text(r.status)) }
+        if r.status == 0 { return .Ok(true) }
+        raw.push_bytes(r.data)
+        if raw.len() > LIMIT { return .Err("answer larger than 4 MB") }
+    }
+    .Ok(false)
+}
+
+priv fn flush(c: i64, mut tx: std.bytes.Bytes) -> bool needs { bloodos.Sys } {
+    let r = if tx.len() > 0 { bloodos.net_send(c, tx) } else { 0 }
+    tx.clear()
+    r >= 0
+}
+
+priv fn tls_error(e: tls.Error) -> str {
+    match e {
+        .Cert { fault, .. } => "certificate refused: ${fault}"
+        .Alert { code, .. } => "the server refused the TLS connection (alert $code). It may not support TLS 1.3"
+        .Protocol { .. } => "TLS protocol error. The server may not support TLS 1.3"
+        _ => "TLS connection cut"
+    }
+}
+
+/// True: the server said it was finished. False: the connection just ended.
+priv fn over_tls(c: i64, host: str, ask: str, mut raw: std.bytes.Bytes) -> Result<bool, str> needs { bloodos.Sys } {
+    let seed: [u8; 32] = [0; 32]
+    if bloodos.Sys.random(mut seed) != 0 { return .Err("no hardware random numbers, so no https") }
+    let pem = match bloodos.read_file("/system/etc/ca.pem") {
+        .Ok(d) => d
+        .Err(_) => return .Err("cannot read /system/etc/ca.pem")
+    }
+    let name = tls.ServerName.parse(host) catch { _ => return .Err("bad host name") }
+    let roots = tls.TrustStore.from_pem(pem) catch { _ => return .Err("bad root certificates") }
+    let now = std.time.Timestamp { ns: bloodos.Sys.time().to_i64() * 1_000_000_000 }
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let cfg = tls.ClientConfig { server_name: name, roots, alpn: ["http/1.1"] }
+    let hs = tls.TlsHandshake.client(move cfg, seed, now)
+    let session = loop (h: tls.TlsHandshake = move hs) {
+        let step = h.step(mut rx, mut tx) catch {
+            e => {
+                let _ = flush(c, mut tx)
+                return .Err(tls_error(e))
+            }
+        }
+        match step {
+            .Established { session, peer } => break session
+            .NeedMore { hs: waiting } => {
+                let sent = flush(c, mut tx)
+                let r = if sent { bloodos.net_recv(c, WAIT) } else { bloodos.Reply { status: -10, data: [] } }
+                if r.status <= 0 {
+                    let _ = waiting.abort()
+                    return .Err(if r.status == 0 { "the server closed the connection" } else { bloodos.error_text(r.status) })
+                }
+                rx.push_bytes(r.data)
+                continue(waiting)
+            }
+        }
+    }
+    let q = std.bytes.of_str(ask)
+    tx.reserve(tls.sealed_len(q.len()))
+    let sealed = session.seal(q, mut tx).is_ok()
+    if !flush(c, mut tx) || !sealed {
+        session.abort()
+        return .Err("could not send the request")
+    }
+    while true {
+        let opened = session.open(mut rx, mut raw, mut tx) catch {
+            e => {
+                let _ = flush(c, mut tx)
+                session.abort()
+                return .Err(tls_error(e))
+            }
+        }
+        match opened {
+            .PeerClosed => {
+                session.close_notify(mut tx)
+                let _ = flush(c, mut tx)
+                return .Ok(true)
+            }
+            .NeedMore => {
+                let _ = flush(c, mut tx)
+                let r = bloodos.net_recv(c, WAIT)
+                if r.status <= 0 {
+                    session.abort()
+                    // Without the closing message the length in the headers has to add up.
+                    return if r.status == 0 { .Ok(false) } else { .Err(bloodos.error_text(r.status)) }
+                }
+                rx.push_bytes(r.data)
+            }
+            _ => {
+                if raw.len() > LIMIT {
+                    session.abort()
+                    return .Err("answer larger than 4 MB")
+                }
+            }
+        }
+    }
+    session.abort()
+    .Ok(false)
+}

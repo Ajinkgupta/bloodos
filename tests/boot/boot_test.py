@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """Boot BloodOS in QEMU and drive it over the serial console, as a user would.
 
-    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench] [disk] [crash] [net]     (default: all, two at a time)
+    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench] [disk] [crash] [net] [https]     (default: all, two at a time)
 """
-import concurrent.futures, hashlib, http.server, os, pathlib, random, re, socket, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, hashlib, http.server, os, pathlib, random, re, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OVMF = os.environ.get("OVMF", "/usr/share/ovmf/OVMF.fd")
@@ -370,7 +370,82 @@ def net():
         site.shutdown()
 
 
-CASES = {"disk": disk, "crash": crash, "net": net, "bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
+class Shop(http.server.BaseHTTPRequestHandler):
+    """A small site with a robots.txt. /cut ends without TLS's closing message or a length."""
+    seen = []
+
+    def do_GET(self):
+        self.seen.append(self.path)
+        pages = {
+            "/robots.txt": "User-agent: *\nDisallow: /private\n",
+            "/": "<title>Shop</title><h1>Welcome</h1><a href=/a.html>A</a> <a href=private/x>P</a><script>no()</script>",
+            "/a.html": "<title>Page A</title><p>Tea &amp; cake</p><a href='/'>home</a>",
+            "/cut": "partial",
+        }
+        self.send_response(200 if self.path in pages else 404)
+        self.end_headers()
+        self.wfile.write(pages.get(self.path, "missing").encode())
+        if self.path != "/cut":
+            self.wfile.flush()
+            self.connection.unwrap()
+
+    def log_message(self, *a):
+        pass
+
+
+def https():
+    """TLS against a private authority: only the right, current, trusted certificate is accepted."""
+    with tempfile.TemporaryDirectory() as d:
+        def openssl(*a):
+            subprocess.run(["openssl", *a], cwd=d, check=True, capture_output=True)
+
+        for ca in ("ca", "other"):
+            openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "30",
+                    "-subj", f"/CN=Test {ca}", "-keyout", f"{ca}.key", "-out", f"{ca}.pem")
+        at, servers = {}, []
+        for name, ca, ip in (("good", "ca", "10.0.2.2"), ("wronghost", "ca", "10.9.9.9"), ("untrusted", "other", "10.0.2.2")):
+            pathlib.Path(d, f"{name}.ext").write_text(f"subjectAltName=IP:{ip}\nbasicConstraints=CA:FALSE\n")
+            openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-subj", f"/CN={name}",
+                    "-keyout", f"{name}.key", "-out", f"{name}.csr")
+            openssl("x509", "-req", "-in", f"{name}.csr", "-CA", f"{ca}.pem", "-CAkey", f"{ca}.key", "-CAcreateserial",
+                    "-days", "20", "-extfile", f"{name}.ext", "-out", f"{name}.pem")
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(f"{d}/{name}.pem", f"{d}/{name}.key")
+            srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Shop)
+            srv.handle_error = lambda *a: None
+            srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            servers.append(srv)
+            at[name] = f"https://10.0.2.2:{srv.server_address[1]}"
+        files = [f"build/{p}=/system/bin/{p}" for p in ("init", "netd", "sh", "net", "scrape")]
+        subprocess.run(["tools/image-builder/mkiso.sh", f"{d}/tls.iso", "", *files, f"{d}/ca.pem=/system/etc/ca.pem"],
+                       cwd=ROOT, check=True, capture_output=True)
+        vm = VM(f"{d}/tls.iso", nic="user,model=virtio-net-pci")
+        try:
+            vm.expect("address 10.0.2.15", 25)
+            vm.run(f"scrape text {at['good']}/a.html", "^Page A$", "^Tea & cake$")
+            vm.run(f"net get {at['wronghost']}/", "certificate refused")
+            vm.run(f"net get {at['untrusted']}/", "certificate refused")
+            vm.run(f"net get {at['good']}/cut", "answer cut short")
+            Shop.seen.clear()
+            vm.run(f"scrape text {at['good']}/private/x", "robots.txt does not allow")
+            vm.run(f"scrape crawl {at['good']}/ 5 /shop", "/shop/1.txt", "/shop/2.txt", "^2 pages$", timeout=20)
+            vm.run("cat /shop/2.txt", "^Tea & cake$")
+            assert "/private/x" not in Shop.seen, "a page robots.txt excludes was fetched"
+        finally:
+            vm.close()
+        vm = VM(f"{d}/tls.iso", "-rtc", "base=2040-01-01", nic="user,model=virtio-net-pci")
+        try:
+            vm.expect("address 10.0.2.15", 25)
+            vm.run(f"net get {at['good']}/", "certificate refused")
+        finally:
+            vm.close()
+        for s in servers:
+            s.shutdown()
+    return "valid certificate accepted; wrong host, untrusted, expired and cut connections refused; robots.txt obeyed"
+
+
+CASES = {"https": https, "disk": disk, "crash": crash, "net": net, "bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
 names = sys.argv[1:] or list(CASES)
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(2) as pool:

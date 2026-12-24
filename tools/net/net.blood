@@ -7,36 +7,10 @@ priv fn failed(what: str, code: i64) -> u64 needs { bloodos.Sys } {
     1
 }
 
-pub struct Url { pub target: str, pub host: str, pub path: str }
-
-/// Only plain http: there is no TLS on BloodOS yet, and pretending otherwise would be worse.
-pub fn parse_url(u: str) -> Option<Url> {
-    if !u.starts_with("http://") { return .None }
-    let rest = u[7..u.len()]
-    let slash = rest.find("/") ?? rest.len()
-    let host = rest[0..slash].clone()
-    if host.len() == 0 { return .None }
-    // The path goes into a request line: nothing that could start another one.
-    for i in 0..rest.len() {
-        if rest.byte(i) <= ' ' || rest.byte(i) >= 127 { return .None }
-    }
-    let target = if host.contains(":") { host.clone() } else { "$host:80" }
-    .Some(Url { target, host, path: if slash == rest.len() { "/" } else { rest[slash..rest.len()].clone() } })
-}
-
 /// Index just past the blank line that ends HTTP headers.
 pub fn body_start(b: [u8]) -> Option<u64> {
     for i in 3..b.len() {
         if b[i] == 10 && b[i - 1] == 13 && b[i - 2] == 10 && b[i - 3] == 13 { return .Some(i + 1) }
-    }
-    .None
-}
-
-/// The Content-Length header of the header bytes, if there is one.
-pub fn content_length(head: str) -> Option<u64> {
-    for l in head.lines() {
-        let at = l.find(":") ?? 0
-        if at > 0 && same_word(l[0..at], "content-length") { return .Some(std.num.parse_u64(l[at + 1..l.len()].trim()) ?? 0) }
     }
     .None
 }
@@ -46,63 +20,24 @@ priv fn first_line(s: str) -> str {
     ""
 }
 
-/// Compare ignoring ASCII case; `low` is lower case.
-priv fn same_word(a: str, low: str) -> bool {
-    if a.len() != low.len() { return false }
-    for i in 0..a.len() {
-        let c = a.byte(i)
-        if (if c >= 'A' && c <= 'Z' { c + 32 } else { c }) != low.byte(i) { return false }
-    }
-    true
-}
-
 priv fn get(url: str, file: str) -> u64 needs { bloodos.Sys } {
-    if url.starts_with("https://") {
-        say("https is not supported yet, only http")
-        return 1
-    }
-    let .Some(u) = parse_url(url) else {
-        say("not an address: $url")
-        return 1
-    }
-    let c = bloodos.net_connect(u.target, 10_000)
-    if c < 0 { return failed(u.target, c) }
-    let sent = bloodos.net_send(c, std.bytes.of_str("GET ${u.path} HTTP/1.0\r\nHost: ${u.host}\r\nUser-Agent: BloodOS\r\nConnection: close\r\n\r\n"))
-    if sent < 0 { return failed(u.target, sent) }
-    let all: Vec<u8> = []
-    while true {
-        let r = bloodos.net_recv(c, 20_000)
-        if r.status < 0 { return failed(u.target, r.status) }
-        if r.status == 0 { break }
-        for v in r.data { all.push(v) }
-        if all.len() > 1 << 20 {
-            say("answer larger than 1 MiB, giving up")
+    let p = match web.fetch(url) {
+        .Err(e) => {
+            say(e)
             return 1
         }
+        .Ok(v) => v
     }
-    let _ = bloodos.net_close(c)
-    let .Some(at) = body_start(all) else {
-        say("${u.target}: not an HTTP answer")
-        return 1
-    }
-    let head = std.text.from_utf8_lossy(all.view_of()[0..at])
-    let first = first_line(head)
-    let got = all.len() - at
-    if content_length(head) is .Some(want) {
-        if got < want {
-            say("cut short: $got of $want bytes")
-            return 1
-        }
-    }
+    let first = first_line(p.head)
     if file.len() == 0 {
         say(first)
-        bloodos.print(std.text.from_utf8_lossy(all.view_of()[at..all.len()]))
+        bloodos.print(std.text.from_utf8_lossy(p.body))
         return 0
     }
     let path = if file.starts_with("/") { file.clone() } else { "/$file" }
-    let w = bloodos.write_file(path, all.view_of()[at..all.len()])
+    let w = bloodos.write_file(path, p.body)
     if w < 0 { return failed(path, w) }
-    say("$first, $got bytes saved to $path")
+    say("$first, ${p.body.len()} bytes saved to $path")
     0
 }
 
@@ -162,7 +97,7 @@ priv fn run(a: Vec<str>) -> u64 needs { bloodos.Sys } {
     }
     if a[0] == "get" && (a.len() == 2 || a.len() == 3) { return get(a[1], if a.len() == 3 { a[2].clone() } else { "" }) }
     if a.len() == 2 && a[0] == "serve" { return serve(std.num.parse_u64(a[1]) ?? 0) }
-    say("net status | net ping HOST | net get http://HOST/PATH [FILE] | net serve PORT")
+    say("net status | net ping HOST | net get URL [FILE] | net serve PORT")
     2
 }
 

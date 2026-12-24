@@ -33,6 +33,8 @@ version is pinned in the `Makefile`; expect upgrades to break the build.
 |---|---|---|
 | `kernel/arch/x86_64/*.S` | assembly | CPU setup, trap entry and exit, port I/O, `memcpy` |
 | `sdk/runtime/start.S` | assembly | `syscall` instruction |
+| `third_party/tls` | Blood | TLS 1.3 client from the Blood 0.0.22 source, fetched by `make toolchain`. Unaudited |
+| `third_party/ca.pem` | data | Mozilla root certificates from the curl project, pinned by SHA-256 |
 | `sdk/runtime/rt.c` | C | `malloc` and the few symbols beneath Blood's own allocator, user programs only |
 | `kernel/tests/host_hal.c` | C | Host stand-ins for unit tests, never in an image |
 | `tools/`, `tests/boot/` | Python, sh | Build and test tooling |

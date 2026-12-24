@@ -110,6 +110,7 @@ priv fn help() needs { bloodos.Sys } {
     bloodos.println("sync              save changed files to disk now")
     bloodos.println("date              date and time, UTC")
     bloodos.println("hash              fingerprints: sha256, blake3, speed")
+    bloodos.println("scrape            web pages as text or links")
     bloodos.println("net               network: status, ping, get, serve")
     bloodos.println("kill PID          end a process and its children")
     bloodos.println("reboot, shutdown")

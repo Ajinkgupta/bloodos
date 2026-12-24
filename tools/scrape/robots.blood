@@ -1,0 +1,91 @@
+namespace scrape
+
+// robots.txt, RFC 9309: the group naming us, else the "*" group; the longest matching rule wins,
+// and Allow wins a tie.
+pub struct Rules { pub allow: Vec<str> = [], pub deny: Vec<str> = [], pub delay_ms: u64 = 0 }
+
+priv fn small(s: str) -> str {
+    let v: Vec<u8> = []
+    for i in 0..s.len() { v.push(low(s.byte(i))) }
+    std.text.from_utf8_lossy(v)
+}
+
+pub fn parse_robots(src: str) -> Rules {
+    let ours = Rules {}
+    let any = Rules {}
+    let named = false
+    let mine = false
+    let star = false
+    let naming = false
+    for raw in src.lines() {
+        let cut = raw.find("#") ?? raw.len()
+        let l = raw[0..cut]
+        let at = l.find(":") ?? 0
+        if at == 0 { continue }
+        let key = small(l[0..at].trim())
+        let v = l[at + 1..l.len()].trim()
+        if key == "user-agent" {
+            if !naming {
+                mine = false
+                star = false
+            }
+            naming = true
+            if small(v) == "bloodos" {
+                mine = true
+                named = true
+            }
+            if v == "*" { star = true }
+            continue
+        }
+        naming = false
+        let delay: u64 = if key == "crawl-delay" { std.num.min(std.num.parse_u64(v) ?? 0, 3600) * 1000 } else { 0 }
+        if mine {
+            if key == "allow" && v.len() > 0 { ours.allow.push(v.clone()) }
+            if key == "disallow" && v.len() > 0 { ours.deny.push(v.clone()) }
+            if delay > 0 { ours.delay_ms = delay }
+        }
+        if star {
+            if key == "allow" && v.len() > 0 { any.allow.push(v.clone()) }
+            if key == "disallow" && v.len() > 0 { any.deny.push(v.clone()) }
+            if delay > 0 { any.delay_ms = delay }
+        }
+    }
+    if named { ours } else { any }
+}
+
+pub fn Rules.allows(r: Rules, path: str) -> bool {
+    let yes: u64 = 0
+    let no: u64 = 0
+    for p in r.allow { if matches(p, path) { yes = std.num.max(yes, p.len()) } }
+    for p in r.deny { if matches(p, path) { no = std.num.max(no, p.len()) } }
+    yes >= no
+}
+
+/// `*` matches anything and a final `$` the end; otherwise the pattern is a prefix.
+priv fn matches(pat: str, path: str) -> bool {
+    let whole = pat.ends_with("$")
+    let n = if whole { pat.len() - 1 } else { pat.len() }
+    // Greedy matching with one point to go back to, so no pattern takes more than n*m steps.
+    let p: u64 = 0
+    let s: u64 = 0
+    let back = std.u64.MAX
+    let from: u64 = 0
+    while true {
+        if p == n && !whole { return true }
+        if p == n && s == path.len() { return true }
+        if p < n && pat.byte(p) == '*' {
+            back = p + 1
+            from = s
+            p += 1
+        } else if p < n && s < path.len() && pat.byte(p) == path.byte(s) {
+            p += 1
+            s += 1
+        } else {
+            if back == std.u64.MAX || from >= path.len() { return false }
+            from += 1
+            s = from
+            p = back
+        }
+    }
+    false
+}

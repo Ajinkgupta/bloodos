@@ -6,7 +6,7 @@ An independent operating system for autonomous agents, written in [Blood](https:
 BloodOS is not a Linux distribution. It has its own x86_64 kernel (about 120 KB) that boots on BIOS and
 UEFI, runs isolated processes under capabilities and quotas, and gives you a shell on the serial console.
 
-> **Version 0.1.0 is a research milestone.** It has no TLS (so no https), GPU or AI model access yet, and it has
+> **Version 0.1.0 is a research milestone.** Its https support is experimental and unaudited, it has no GPU or AI model access yet, and it has
 > had no independent security review. See [ROADMAP.md](ROADMAP.md) for what works.
 
 ## Try it

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- `https`, experimental: `net get` and the new `scrape` command, with certificate checks that cannot be turned off.
 - `hash`: SHA-256 and BLAKE3 of files.
 - Fixed: the program runtime could hand out memory twice when a program used large buffers.
 

@@ -173,6 +173,12 @@ int getppid(void) { return 1; }
 int sched_yield(void) { sys_yield(); return 0; }
 uint64_t pthread_self(void) { return 1; }
 int pthread_atfork(void *a, void *b, void *c) { (void)a; (void)b; (void)c; return 0; }
+/* One thread: a key is one slot. Its destructor would run when a thread ends, which never happens. */
+static const void *slots[32];
+static unsigned slot_count;
+int pthread_key_create(unsigned *k, void (*f)(void *)) { (void)f; if (slot_count == 32) return 11; *k = slot_count++; return 0; }
+int pthread_setspecific(unsigned k, const void *v) { if (k >= slot_count) return 22; slots[k] = v; return 0; }
+void *pthread_getspecific(unsigned k) { return k < slot_count ? (void *)slots[k] : 0; }
 int atexit(void *f) { (void)f; return 0; }
 unsigned long getauxval(unsigned long k) { (void)k; return 0; }
 void *dlsym(void *h, const char *n) { (void)h; (void)n; return 0; }
