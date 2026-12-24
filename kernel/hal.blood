@@ -1,0 +1,33 @@
+namespace kernel
+
+/// The hardware abstraction layer. Implemented in kernel/arch/<arch>/.
+pub extern service Hal {
+    fn outb(port: u16, v: u8) = "hal_outb";
+    fn outw(port: u16, v: u16) = "hal_outw";
+    fn inb(port: u16) -> u8 = "hal_inb";
+    fn rdtsc() -> u64 = "hal_rdtsc";
+    fn read_cr2() -> u64 = "hal_read_cr2";
+    fn read_cr3() -> u64 = "hal_read_cr3";
+    fn write_cr3(pa: u64) = "hal_write_cr3";
+    fn features() -> u64 = "hal_features";
+    fn copy(dst: u64, src: u64, n: u64) = "hal_copy";
+    fn zero(dst: u64, n: u64) = "hal_zero";
+    fn frame_init(frame: u64) = "hal_frame_init";
+    /// Run a process until it traps; returns the trap vector (256 = system call).
+    fn enter(frame: u64, cr3: u64) -> u64 = "hal_enter";
+    /// Sleep until an interrupt; returns the mask of IRQ lines that fired.
+    fn idle() -> u64 = "hal_idle";
+    fn boot_info(i: u64) -> u64 = "hal_boot_info";
+    fn panic_info(i: u64) -> u64 = "hal_panic_info";
+    fn break_test(addr: u64) -> u64 = "hal_break_test";
+    fn reset() = "hal_reset";
+    fn halt() = "hal_halt";
+}
+
+// Raw memory. Addresses are kernel-virtual (direct map); Hal needs trusted callers anyway.
+pub fn load64(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u64>(a).read() }
+pub fn store64(a: u64, v: u64) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u64>(a).write(v) }
+pub fn load32(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(a).read().to_u64() }
+pub fn load16(a: u64) -> u64 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(a).read().to_u64() }
+pub fn load8(a: u64) -> u8 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u8>(a).read() }
+pub fn store8(a: u64, v: u8) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u8>(a).write(v) }

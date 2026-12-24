@@ -1,0 +1,24 @@
+namespace init
+
+/// First process: keep a shell running and reap orphans.
+pub fn main() {
+    provide { bloodos.Sys } {
+        let shell: i64 = 0
+        while true {
+            if shell <= 0 {
+                let room = bloodos.spare()
+                shell = bloodos.spawn(bloodos.Spec {
+                    path: "/system/bin/sh", name: "sh", caps: bloodos.ALL,
+                    pages: room.0 - room.0 / 16, procs: 28, storage_pages: room.0
+                })
+                if shell < 0 {
+                    bloodos.println("init: cannot start the shell: ${bloodos.error_text(shell)}")
+                    let _ = bloodos.Sys.sleep(5000)
+                }
+            }
+            if bloodos.wait(0) is .Some(e) {
+                if e.pid == shell.to_u64() { shell = 0 }
+            }
+        }
+    }
+}

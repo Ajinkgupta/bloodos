@@ -1,0 +1,103 @@
+namespace kernel
+
+@derive(Copy)
+pub struct Spec {
+    pub caps: u64 = 0
+    pub pages: u64 = 0
+    pub procs: u64 = 0
+    pub share: u64 = 100
+    pub budget_ms: u64 = 0
+    pub storage: u64 = 0
+    pub path: Text = Text {}
+    pub ws: Text = Text {}
+    pub args: Text = Text {}
+    pub name: Text = Text {}
+}
+
+/// What a parent may give away. Pure, so the whole policy is unit-tested. Returns 0 or an error.
+pub fn spawn_check(p: Proc, s: Spec) -> u64 {
+    if p.caps & CAP_SPAWN == 0 || s.caps & ~p.caps != 0 { return E_PERM }
+    if s.ws.len > 0 && !path_ok(s.ws) { return E_INVAL }
+    // Only a process with host file access may choose another workspace for its child.
+    if p.caps & CAP_FS_HOST == 0 && !s.ws.same(p.ws) { return E_PERM }
+    if s.share == 0 || s.share > 100 { return E_INVAL }
+    let used = p.pages + p.lent_pages
+    if used > p.page_quota || s.pages > p.page_quota - used { return E_QUOTA }
+    if p.lent_procs >= p.proc_quota || s.procs > p.proc_quota - p.lent_procs - 1 { return E_QUOTA }
+    if p.share < 100 && (p.lent_share > p.share || s.share > p.share - p.lent_share) { return E_QUOTA }
+    if p.budget_ms > 0 && (s.budget_ms == 0 || s.budget_ms > p.budget_ms) { return E_QUOTA }
+    if s.storage > p.storage_pages { return E_QUOTA }
+    0
+}
+
+/// A parent's CPU budget after giving `given` away. It is spent, not lent: it does not come back.
+/// 0 means unlimited, so a limited budget that is used up becomes the smallest limit instead.
+pub fn budget_after(own: u64, given: u64) -> u64 {
+    if own == 0 { 0 } else { std.num.max(own - given, 1) }
+}
+
+/// Create a process from `s`, charged to slot `by` (MAX_PROCS for init). Returns its pid or an error.
+pub fn Kernel.spawn(mut k: Kernel, by: u64, s: Spec) -> u64 needs { Hal, std.Unsafe } {
+    let f = k.file_find(s.path)
+    if f >= MAX_FILES { return E_NOENT }
+    if by < MAX_PROCS {
+        let deny = spawn_check(k.procs[by], s)
+        if deny != 0 { return deny }
+        if !may_access(k.procs[by].caps, k.procs[by].ws, s.path, CAP_FS_READ) && !k.files[f].ro { return E_PERM }
+    }
+    let i: u64 = 0
+    while i < MAX_PROCS && k.procs[i].state != FREE { i += 1 }
+    if i == MAX_PROCS { return E_QUOTA }
+    let pid = k.next_pid
+    let parent = if by < MAX_PROCS { k.procs[by].pid } else { 0 }
+    k.procs[i] = Proc {
+        state: ZOMBIE, pid, parent, lender: parent, caps: s.caps, page_quota: s.pages,
+        proc_quota: s.procs, share: s.share, budget_ms: s.budget_ms, storage_pages: s.storage,
+        name: s.name, ws: s.ws, args: s.args, heap: HEAP_BASE
+    }
+    let entry = k.build(i, f)
+    if entry == 0 {
+        k.release_memory(i)
+        k.procs[i] = Proc {}
+        return E_NOEXEC
+    }
+    if by < MAX_PROCS {
+        k.procs[by].lent_pages += s.pages
+        k.procs[by].lent_procs += s.procs + 1
+        if k.procs[by].share < 100 { k.procs[by].lent_share += s.share }
+        k.procs[by].budget_ms = budget_after(k.procs[by].budget_ms, s.budget_ms)
+    }
+    k.next_pid += 1
+    k.procs[i].state = READY
+    pid
+}
+
+/// Address space, stack and first frame for slot `i`. Returns the entry point, or 0.
+priv fn Kernel.build(mut k: Kernel, i: u64, f: u64) -> u64 needs { Hal, std.Unsafe } {
+    let root = k.proc_page(i)
+    if root == 0 { return 0 }
+    k.procs[i].root = root
+    // The upper half is the kernel, shared by every process and never user-accessible.
+    Hal.copy(k.hhdm + root + 2048, k.hhdm + k.root + 2048, 2048)
+    let frame = k.proc_page(i)
+    if frame == 0 { return 0 }
+    k.procs[i].frame = k.hhdm + frame
+    if k.procs[i].caps & CAP_IPC != 0 {
+        let mail = k.proc_page(i)
+        if mail == 0 { return 0 }
+        k.procs[i].mail = k.hhdm + mail
+    }
+    let entry = k.load_elf(i, f)
+    if entry == 0 { return 0 }
+    for n in 1..STACK_PAGES + 1 {
+        if k.map_page(i, USER_TOP - n * PAGE, PTE_W | PTE_NX) == 0 { return 0 }
+    }
+    let fr = k.hhdm + frame
+    Hal.frame_init(fr)
+    store64(fr + F_RIP * 8, entry)
+    store64(fr + F_CS * 8, 0x23)
+    store64(fr + F_FLAGS * 8, 0x202)
+    store64(fr + F_RSP * 8, USER_TOP - 16)
+    store64(fr + F_SS * 8, 0x1b)
+    entry
+}

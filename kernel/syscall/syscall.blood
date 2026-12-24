@@ -1,0 +1,315 @@
+namespace kernel
+
+// Errors are returned as small negative numbers in two's complement.
+pub const E_PERM: u64 = 0xffff_ffff_ffff_ffff
+pub const E_NOENT: u64 = 0xffff_ffff_ffff_fffe
+pub const E_INVAL: u64 = 0xffff_ffff_ffff_fffd
+pub const E_QUOTA: u64 = 0xffff_ffff_ffff_fffc
+pub const E_AGAIN: u64 = 0xffff_ffff_ffff_fffb
+pub const E_FAULT: u64 = 0xffff_ffff_ffff_fffa
+pub const E_NOPROC: u64 = 0xffff_ffff_ffff_fff9
+pub const E_NOSYS: u64 = 0xffff_ffff_ffff_fff8
+pub const E_NOEXEC: u64 = 0xffff_ffff_ffff_fff7
+
+priv fn Kernel.arg(k: Kernel, i: u64, word: u64) -> u64 needs { std.Unsafe } {
+    load64(k.procs[i].frame + word * 8)
+}
+
+/// Text from kernel memory; the caller has already bounded `n` by TEXT_MAX.
+pub fn text_at(addr: u64, n: u64) -> Text needs { std.Unsafe } {
+    let t = Text { len: n }
+    for j in 0..n { t.bytes[j] = load8(addr + j) }
+    t
+}
+
+/// A user string argument, or an empty text when it is too long or unreadable.
+priv fn Kernel.text_arg(k: Kernel, i: u64, ptr: u64, n: u64) -> Text needs { Hal, std.Unsafe } {
+    if n > TEXT_MAX || !k.copy_in(i, ptr, n, k.scratch) { return Text {} }
+    text_at(k.scratch, n)
+}
+
+/// Run the system call in process `i`'s frame. False: it blocked and will be retried.
+pub fn Kernel.syscall(mut k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
+    let nr = k.arg(i, F_RAX)
+    let a = k.arg(i, F_RDI)
+    let b = k.arg(i, F_RSI)
+    let c = k.arg(i, F_RDX)
+    let d = k.arg(i, F_R10)
+    let e = k.arg(i, F_R8)
+    let frame = k.procs[i].frame
+    let r: u64 = match nr {
+        0 => ABI_VERSION
+        1 => { k.destroy(i, a); return true }
+        2 => k.sys_write(i, a, b)
+        3 => k.sys_read(i, a, b)
+        4 => k.sys_spawn(i, a, b)
+        5 => k.sys_wait(i, a, b)
+        6 => k.sys_kill(i, a)
+        7 => 0
+        8 => {
+            k.procs[i].wake = k.ticks + std.num.min(a, 86_400_000) * HZ / 1000 + 1
+            store64(frame + F_RAX * 8, 0)
+            k.procs[i].state = BLOCK_SLEEP
+            return true
+        }
+        9 => k.procs[i].pid
+        10 => k.sys_mem(i, a)
+        11 => k.sys_file_read(i, a, b, c, d, e)
+        12 => k.sys_file_write(i, a, b, c, d, e)
+        13 => k.sys_file_remove(i, a, b)
+        14 => k.sys_file_list(i, a, b)
+        15 => k.sys_send(i, a, b, c)
+        16 => k.sys_recv(i, a, b)
+        17 => k.sys_revoke(i, a, b)
+        18 => k.sys_proc_info(i, a, b)
+        19 => k.sys_info(i, a)
+        20 => k.sys_power(i, a)
+        21 => k.ms()
+        22 => k.sys_args(i, a, b)
+        _ => E_NOSYS
+    }
+    if k.procs[i].state == READY {
+        store64(frame + F_RAX * 8, r)
+        return true
+    }
+    false
+}
+
+priv fn Kernel.sys_write(k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_CONSOLE == 0 { return E_PERM }
+    let len = std.num.min(n, PAGE)
+    if !k.copy_in(i, ptr, len, k.scratch) { return E_FAULT }
+    for j in 0..len {
+        let ch = load8(k.scratch + j)
+        if ch == '\n' { put_byte('\r') }
+        put_byte(ch)
+    }
+    len
+}
+
+priv fn Kernel.sys_read(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_CONSOLE == 0 { return E_PERM }
+    if n == 0 { return 0 }
+    if k.rx_head == k.rx_tail {
+        k.procs[i].state = BLOCK_READ
+        return 0
+    }
+    let got: u64 = 0
+    while got < n && got < 256 && k.rx_head != k.rx_tail {
+        store8(k.scratch + got, k.rx[k.rx_tail])
+        k.rx_tail = (k.rx_tail + 1) % 256
+        got += 1
+    }
+    if k.copy_out(i, ptr, got, k.scratch) { got } else { E_FAULT }
+}
+
+priv fn Kernel.sys_spawn(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if n < 80 || n > 80 + 4 * TEXT_MAX { return E_INVAL }
+    let m = k.scratch
+    if !k.copy_in(i, ptr, n, m) { return E_FAULT }
+    let pl = load64(m + 48)
+    let wl = load64(m + 56)
+    let al = load64(m + 64)
+    let nl = load64(m + 72)
+    if pl > TEXT_MAX || wl > TEXT_MAX || al > TEXT_MAX || nl > TEXT_MAX || 80 + pl + wl + al + nl != n { return E_INVAL }
+    let s = Spec {
+        caps: load64(m), pages: load64(m + 8), procs: load64(m + 16),
+        share: load64(m + 24), budget_ms: load64(m + 32), storage: load64(m + 40),
+        path: text_at(m + 80, pl), ws: text_at(m + 80 + pl, wl),
+        args: text_at(m + 80 + pl + wl, al), name: text_at(m + 80 + pl + wl + al, nl)
+    }
+    k.spawn(i, s)
+}
+
+/// wait(pid or 0 for any child, nohang) -> pid << 32 | exit code
+priv fn Kernel.sys_wait(mut k: Kernel, i: u64, pid: u64, nohang: u64) -> u64 {
+    let me = k.procs[i].pid
+    let any = false
+    for j in 0..MAX_PROCS {
+        let q = k.procs[j]
+        if q.state != FREE && q.parent == me && (pid == 0 || q.pid == pid) {
+            any = true
+            if q.state == ZOMBIE {
+                k.reap(j)
+                return q.pid << 32 | q.exit
+            }
+        }
+    }
+    if !any { return E_NOPROC }
+    if nohang != 0 { return E_AGAIN }
+    k.procs[i].state = BLOCK_WAIT
+    0
+}
+
+/// Slot of `pid` if process `i` may control it (its own tree, or CAP_ADMIN), else MAX_PROCS.
+priv fn Kernel.controlled(k: Kernel, i: u64, pid: u64) -> u64 {
+    let j = k.find(pid)
+    if j >= MAX_PROCS { return MAX_PROCS }
+    if k.procs[i].caps & CAP_ADMIN != 0 || k.in_tree(j, k.procs[i].pid) { j } else { MAX_PROCS }
+}
+
+priv fn Kernel.sys_kill(mut k: Kernel, i: u64, pid: u64) -> u64 needs { Hal, std.Unsafe } {
+    if pid <= 1 { return E_PERM }
+    if k.controlled(i, pid) >= MAX_PROCS { return E_NOPROC }
+    k.kill_tree(pid, 137)
+    0
+}
+
+/// Grow the heap by `pages`; returns the address of the new memory.
+priv fn Kernel.sys_mem(mut k: Kernel, i: u64, pages: u64) -> u64 needs { Hal, std.Unsafe } {
+    let p = k.procs[i]
+    if pages == 0 || p.pages + p.lent_pages > p.page_quota || pages > p.page_quota - p.pages - p.lent_pages { return E_QUOTA }
+    let base = p.heap
+    for n in 0..pages {
+        if k.map_page(i, base + n * PAGE, PTE_W | PTE_NX) == 0 { return E_QUOTA }
+        k.procs[i].heap += PAGE
+    }
+    base
+}
+
+priv fn Kernel.sys_file_read(k: Kernel, i: u64, ptr: u64, n: u64, off: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let path = k.text_arg(i, ptr, n)
+    let p = k.procs[i]
+    if !may_access(p.caps, p.ws, path, CAP_FS_READ) { return E_PERM }
+    let f = k.file_find(path)
+    if f >= MAX_FILES { return E_NOENT }
+    let size = k.files[f].size
+    if off >= size { return 0 }
+    let take = std.num.min(std.num.min(len, size - off), PAGE)
+    k.file_load(f, off, take, k.scratch)
+    if k.copy_out(i, buf, take, k.scratch) { take } else { E_FAULT }
+}
+
+/// file_write(path, off, buf): off = MAX truncates the file and writes from the start.
+priv fn Kernel.sys_file_write(mut k: Kernel, i: u64, ptr: u64, n: u64, off: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let path = k.text_arg(i, ptr, n)
+    let p = k.procs[i]
+    if !may_access(p.caps, p.ws, path, CAP_FS_WRITE) { return E_PERM }
+    let take = std.num.min(len, PAGE)
+    if !k.copy_in(i, buf, take, k.scratch) { return E_FAULT }
+    let at = off
+    if off == std.u64.MAX {
+        at = 0
+        let f = k.file_find(path)
+        if f < MAX_FILES {
+            if k.files[f].ro { return E_PERM }
+            k.file_remove(f)
+        }
+    }
+    k.file_write(i, path, at, k.scratch, take)
+}
+
+priv fn Kernel.sys_file_remove(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    let path = k.text_arg(i, ptr, n)
+    let p = k.procs[i]
+    if !may_access(p.caps, p.ws, path, CAP_FS_WRITE) { return E_PERM }
+    let f = k.file_find(path)
+    if f >= MAX_FILES { return E_NOENT }
+    if k.files[f].ro { return E_PERM }
+    k.file_remove(f)
+    0
+}
+
+/// file_list(index, buf[112]) -> 1 visible, 0 empty or hidden, E_NOENT past the end
+priv fn Kernel.sys_file_list(k: Kernel, i: u64, f: u64, buf: u64) -> u64 needs { Hal, std.Unsafe } {
+    if f >= MAX_FILES { return E_NOENT }
+    let p = k.procs[i]
+    if !k.files[f].used || !may_access(p.caps, p.ws, k.files[f].path, CAP_FS_READ) { return 0 }
+    store64(k.scratch, k.files[f].size)
+    store64(k.scratch + 8, k.files[f].path.len)
+    for j in 0..TEXT_MAX { store8(k.scratch + 16 + j, k.files[f].path.bytes[j]) }
+    if k.copy_out(i, buf, 112, k.scratch) { 1 } else { E_FAULT }
+}
+
+/// send(pid, ptr, len): both ends need CAP_IPC. The kernel stamps the sender's pid.
+priv fn Kernel.sys_send(mut k: Kernel, i: u64, pid: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_IPC == 0 { return E_PERM }
+    if n > MAIL_SIZE - 16 { return E_INVAL }
+    let j = k.find(pid)
+    if j >= MAX_PROCS || k.procs[j].mail == 0 || k.procs[j].caps & CAP_IPC == 0 { return E_NOPROC }
+    if k.procs[j].mail_count == MAIL_SLOTS { return E_AGAIN }
+    if !k.copy_in(i, ptr, n, k.scratch) { return E_FAULT }
+    let slot = k.procs[j].mail + (k.procs[j].mail_head + k.procs[j].mail_count) % MAIL_SLOTS * MAIL_SIZE
+    store64(slot, k.procs[i].pid)
+    store64(slot + 8, n)
+    Hal.copy(slot + 16, k.scratch, n)
+    k.procs[j].mail_count += 1
+    0
+}
+
+/// recv(buf, len) -> bytes stored: u64 sender, then the message
+priv fn Kernel.sys_recv(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_IPC == 0 || k.procs[i].mail == 0 { return E_PERM }
+    if k.procs[i].mail_count == 0 {
+        k.procs[i].state = BLOCK_RECV
+        return 0
+    }
+    let slot = k.procs[i].mail + k.procs[i].mail_head * MAIL_SIZE
+    let n = load64(slot + 8)
+    if len < n + 8 { return E_INVAL }
+    store64(k.scratch, load64(slot))
+    Hal.copy(k.scratch + 8, slot + 16, n)
+    if !k.copy_out(i, buf, n + 8, k.scratch) { return E_FAULT }
+    k.procs[i].mail_head = (k.procs[i].mail_head + 1) % MAIL_SLOTS
+    k.procs[i].mail_count -= 1
+    n + 8
+}
+
+priv fn Kernel.sys_revoke(mut k: Kernel, i: u64, pid: u64, mask: u64) -> u64 {
+    if k.controlled(i, pid) >= MAX_PROCS { return E_NOPROC }
+    if pid == 1 && k.procs[i].pid != 1 { return E_PERM }
+    for j in 0..MAX_PROCS {
+        if k.procs[j].state != FREE && k.in_tree(j, pid) { k.procs[j].caps &= ~mask }
+    }
+    0
+}
+
+/// proc_info(index, buf[320]) -> 1 visible, 0 empty or hidden, E_NOENT past the end
+priv fn Kernel.sys_proc_info(k: Kernel, i: u64, j: u64, buf: u64) -> u64 needs { Hal, std.Unsafe } {
+    if j >= MAX_PROCS { return E_NOENT }
+    if k.procs[j].state == FREE { return 0 }
+    if k.procs[i].caps & CAP_ADMIN == 0 && !k.in_tree(j, k.procs[i].pid) { return 0 }
+    let q = k.procs[j]
+    let words: [u64; 16] = [
+        q.pid, q.parent, q.state, q.caps, q.pages, q.page_quota, q.lent_pages, q.proc_quota,
+        q.lent_procs, q.share, q.cycles / k.tsc_khz, q.budget_ms, q.storage_pages,
+        k.storage_used(q.ws), q.name.len, q.ws.len
+    ]
+    for w in 0..16u64 { store64(k.scratch + w * 8, words[w]) }
+    for t in 0..TEXT_MAX {
+        store8(k.scratch + 128 + t, q.name.bytes[t])
+        store8(k.scratch + 224 + t, q.ws.bytes[t])
+    }
+    if k.copy_out(i, buf, 320, k.scratch) { 1 } else { E_FAULT }
+}
+
+priv fn Kernel.sys_info(k: Kernel, i: u64, buf: u64) -> u64 needs { Hal, std.Unsafe } {
+    let live: u64 = 0
+    for j in 0..MAX_PROCS {
+        if k.procs[j].state != FREE && k.procs[j].state != ZOMBIE { live += 1 }
+    }
+    let words: [u64; 8] = [k.pmm.usable, k.pmm.free, k.ms(), live, k.switches, k.syscalls, k.tsc_khz, k.boot_ms]
+    for w in 0..8u64 { store64(k.scratch + w * 8, words[w]) }
+    if k.copy_out(i, buf, 64, k.scratch) { 0 } else { E_FAULT }
+}
+
+priv fn Kernel.sys_power(k: Kernel, i: u64, op: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_POWER == 0 { return E_PERM }
+    if op > 1 { return E_INVAL }
+    if op == 1 {
+        puts("[kernel] reboot\n")
+        Hal.reset()
+    }
+    puts("[kernel] power off\n")
+    // ACPI PM1a control port of QEMU's q35 and i440fx machines. Elsewhere this only halts.
+    Hal.outw(0x604, 0x2000)
+    Hal.halt()
+    0
+}
+
+priv fn Kernel.sys_args(k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let t = k.procs[i].args
+    if len < t.len { return E_INVAL }
+    for j in 0..t.len { store8(k.scratch + j, t.bytes[j]) }
+    if k.copy_out(i, buf, t.len, k.scratch) { t.len } else { E_FAULT }
+}

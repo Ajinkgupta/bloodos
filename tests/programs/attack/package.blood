@@ -1,0 +1,7 @@
+Package {
+    name: "attack"
+    entry: "attack.main"
+    caps: []
+    deps: [Dep { name: "bloodos", allow_ffi: true, caps: [] }]
+    ffi: Ffi { symbols: ["sys_peek", "sys_poke", "sys_jump", "sys_cli", "sys_write", "sys_info", "sys_spawn"] }
+}

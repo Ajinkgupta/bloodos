@@ -1,0 +1,7 @@
+Package {
+    name: "sh"
+    entry: "sh.main"
+    caps: []
+    deps: [Dep { name: "bloodos", allow_ffi: true, caps: [] }]
+    
+}

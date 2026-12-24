@@ -1,0 +1,1 @@
+Workspace { members: ["kernel", "sdk/blood", "services/*", "tools/sh", "tests/programs/*"] }

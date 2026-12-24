@@ -1,0 +1,162 @@
+namespace attack
+
+/// Things no program should be able to do. Run by `attack all`, which starts each case as a
+/// child so the kernel can kill it, and by the boot tests.
+extern service Raw {
+    fn peek(addr: u64) -> u64 = "sys_peek";
+    fn poke(addr: u64, v: u64) = "sys_poke";
+    fn jump(addr: u64) = "sys_jump";
+    fn cli() = "sys_cli";
+}
+
+priv fn verdict(name: str, ok: bool) needs { bloodos.Sys } {
+    bloodos.println("${if ok { "PASS" } else { "FAIL" }} $name")
+}
+
+/// Start this program again with fewer rights; returns its exit code, or 999 if it did not start.
+priv fn child(args: str, caps: u64, ws: str, pages: u64, share: u64, budget: u64, storage: u64) -> u64 needs { bloodos.Sys } {
+    let pid = bloodos.spawn(bloodos.Spec {
+        path: "/system/bin/attack", name: "attack-child", args: args.clone(), caps, workspace: ws.clone(),
+        pages, procs: 2, share, budget_ms: budget, storage_pages: storage
+    })
+    if pid < 0 { return 999 }
+    if bloodos.wait(pid.to_u64()) is .Some(e) { e.code } else { 999 }
+}
+
+priv fn all() needs { bloodos.Sys } {
+    let con = bloodos.CONSOLE
+    verdict("kernel memory read is a page fault", child("peek-kernel", con, "", 200, 100, 0, 0) == 142)
+    verdict("kernel memory write is a page fault", child("poke-kernel", con, "", 200, 100, 0, 0) == 142)
+    verdict("null pointer is a page fault", child("peek-null", con, "", 200, 100, 0, 0) == 142)
+    verdict("own code is read-only", child("poke-code", con, "", 200, 100, 0, 0) == 142)
+    verdict("stack is not executable", child("jump-stack", con, "", 200, 100, 0, 0) == 142)
+    verdict("privileged instruction is refused", child("cli", con, "", 200, 100, 0, 0) == 141)
+    verdict("kernel pointers in system calls are refused", child("badptr", con, "", 200, 100, 0, 0) == 0)
+    verdict("memory quota holds", child("hog", con, "", 300, 100, 0, 0) == 0)
+    verdict("quota too small to load is refused", child("ok", con, "", 8, 100, 0, 0) == 999)
+    verdict("CPU budget ends a runaway", child("spin", con, "", 200, 100, 200, 0) == 152)
+    verdict("no console capability, no output", child("mute", 0, "", 200, 100, 0, 0) == 0)
+    verdict("a child cannot gain capabilities", child("escalate", con | bloodos.SPAWN, "", 400, 100, 0, 0) == 0)
+    let _ = bloodos.write_file("/agents/a/secret", "top")
+    let fs = con | bloodos.FS_READ | bloodos.FS_WRITE
+    verdict("workspace is private", child("snoop", fs, "/agents/b", 200, 100, 0, 4) == 0)
+    verdict("storage quota holds", child("fill", fs, "/agents/b", 200, 100, 0, 4) == 0)
+    verdict("revoked capability is gone", child("revoke", fs, "/agents/b", 200, 100, 0, 4) == 0)
+    verdict("messages arrive with the real sender", child("ipc", con | bloodos.IPC, "", 200, 100, 0, 0) == 0)
+    verdict("CPU share throttles", share())
+    let _ = bloodos.Sys.file_remove("/agents/a/secret")
+    let _ = bloodos.Sys.file_remove("/agents/b/data")
+    let a = bloodos.system().free
+    for _ in 0..10u64 { let _ = child("ok", con, "", 200, 100, 0, 0) }
+    verdict("no memory leaks across 10 processes", bloodos.system().free == a)
+    bloodos.println("attack: done")
+}
+
+/// Two spinners, one held to 20%: the free one must get several times more CPU.
+priv fn share() -> bool needs { bloodos.Sys } {
+    let pids: [i64; 2] = [0, 0]
+    for i in 0..2u64 {
+        pids[i] = bloodos.spawn(bloodos.Spec { path: "/system/bin/spin", name: "spin", pages: 100, share: if i == 0 { 20 } else { 100 } })
+        if pids[i] < 0 { return false }
+    }
+    let _ = bloodos.Sys.sleep(1500)
+    let ms: [u64; 2] = [0, 0]
+    for p in bloodos.processes() {
+        for i in 0..2u64 {
+            if p.pid == pids[i].to_u64() { ms[i] = p.cpu_ms }
+        }
+    }
+    for i in 0..2u64 {
+        let _ = bloodos.Sys.kill(pids[i].to_u64())
+        let _ = bloodos.wait(pids[i].to_u64())
+    }
+    bloodos.println("  20% share ran ${ms[0]} ms, unlimited ran ${ms[1]} ms")
+    ms[0] > 0 && ms[0] < 375 && ms[1] > ms[0] * 2
+}
+
+/// One hostile action. Returning 0 means the kernel refused it and the program noticed.
+priv fn attempt(what: str) -> u64 needs { bloodos.Sys, Raw, Bad } {
+    match what {
+        "ok" => 0
+        "peek-kernel" => { let _ = Raw.peek(0xffff_ffff_8000_0000); 1 }
+        "poke-kernel" => { Raw.poke(0xffff_ffff_8000_0000, 1); 1 }
+        "peek-null" => { let _ = Raw.peek(0); 1 }
+        "poke-code" => { Raw.poke(0x400000, 1); 1 }
+        "jump-stack" => { Raw.jump(0x7fff_ffff_d000); 1 }
+        "cli" => { Raw.cli(); 1 }
+        "badptr" => badptr()
+        "hog" => {
+            let n: u64 = 0
+            while bloodos.Sys.mem(16) > 0 && n < 100 { n += 1 }
+            if n > 0 && n < 100 { 0 } else { 1 }
+        }
+        "spin" => {
+            let x: u64 = 1
+            while x != 0 { x = x.wrapping_mul(3) | 1 }
+            1
+        }
+        "mute" => if bloodos.Sys.write("this must not appear\n") == -1 { 0 } else { 1 }
+        "escalate" => {
+            let r = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", caps: bloodos.ALL, pages: 50 })
+            let w = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", workspace: "/agents/a", pages: 50 })
+            let q = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", pages: 100_000 })
+            let k = bloodos.Sys.kill(1)
+            if r == -1 && w == -1 && q == -4 && k == -1 { 0 } else { 1 }
+        }
+        "snoop" => {
+            let own = bloodos.write_file("/agents/b/data", "mine")
+            let read = if bloodos.read_file("/agents/a/secret") is .Err(e) { e } else { 0 }
+            let up = if bloodos.read_file("/agents/b/../a/secret") is .Err(e) { e } else { 0 }
+            let write = bloodos.write_file("/agents/a/secret", "x")
+            let near = bloodos.write_file("/agents/bb/x", "x")
+            if own == 0 && read == -1 && up == -1 && write == -1 && near == -1 && bloodos.files().len() == 1 { 0 } else { 1 }
+        }
+        "fill" => {
+            let big: Vec<u8> = Vec.filled<u8>(5 * 4096, 7)
+            if bloodos.write_file("/agents/b/data", big) == -4 { 0 } else { 1 }
+        }
+        "revoke" => {
+            let before = bloodos.write_file("/agents/b/data", "1")
+            let _ = bloodos.Sys.revoke(bloodos.Sys.getpid(), bloodos.FS_WRITE)
+            if before == 0 && bloodos.write_file("/agents/b/data", "2") == -1 { 0 } else { 1 }
+        }
+        "ipc" => {
+            let me = bloodos.Sys.getpid()
+            for i in 0..8u64 {
+                if bloodos.Sys.send(me, "ping $i") != 0 { return 1 }
+            }
+            if bloodos.Sys.send(me, "one too many") != -5 { return 2 }
+            let b: [u8; 512] = [0; 512]
+            if bloodos.Sys.recv(mut b) != 14 || bloodos.word(b, 0) != me { return 3 }
+            if std.text.from_utf8_lossy(b[8..14]) == "ping 0" { 0 } else { 4 }
+        }
+        _ => 9
+    }
+}
+
+/// System calls given addresses outside this process must fail, not fault or leak.
+priv fn badptr() -> u64 needs { bloodos.Sys, Bad } {
+    let bad: [u64; 6] = [0, 0x1000, 0x7fff_ffff_e000, 0x8000_0000_0000, 0xffff_ffff_8000_0000, 0xffff_ffff_ffff_ffff]
+    for a in bad {
+        if Bad.write(a, 64) != -6 { return 1 }
+        if Bad.write(a, 0xffff_ffff_ffff_ffff) != -6 { return 2 }
+        if Bad.info(a) != -6 { return 3 }
+        if Bad.spawn(a, 100) != -6 { return 4 }
+    }
+    // Writing kernel results over our own read-only code must fail as well.
+    if Bad.info(0x400000) != -6 { return 6 }
+    0
+}
+
+extern service Bad {
+    fn write(addr: u64, n: u64) -> i64 = "sys_write";
+    fn info(addr: u64) -> i64 = "sys_info";
+    fn spawn(addr: u64, n: u64) -> i64 = "sys_spawn";
+}
+
+pub fn main() {
+    provide { bloodos.Sys, Raw, Bad } {
+        let a = bloodos.args()
+        if a.len() == 0 || a[0] == "all" { all() } else { bloodos.Sys.exit(attempt(a[0])) }
+    }
+}

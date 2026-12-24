@@ -1,0 +1,82 @@
+namespace kernel
+
+pub const FILE_PAGES: u64 = 32
+
+/// A file in the RAM filesystem. Boot modules are read-only and used in place through `base`.
+@derive(Copy)
+pub struct File {
+    pub used: bool = false
+    pub ro: bool = false
+    pub path: Text = Text {}
+    pub size: u64 = 0
+    pub base: u64 = 0
+    pub pages: [u64; 32] = [0; 32]
+}
+
+pub fn Kernel.file_find(k: Kernel, path: Text) -> u64 {
+    for f in 0..MAX_FILES {
+        if k.files[f].used && k.files[f].path.same(path) { return f }
+    }
+    MAX_FILES
+}
+
+pub fn Kernel.file_add(mut k: Kernel, path: Text) -> u64 {
+    for f in 0..MAX_FILES {
+        if !k.files[f].used {
+            k.files[f] = File { used: true, path }
+            return f
+        }
+    }
+    MAX_FILES
+}
+
+/// Pages held by files under a workspace.
+pub fn Kernel.storage_used(k: Kernel, ws: Text) -> u64 {
+    let n: u64 = 0
+    for f in 0..MAX_FILES {
+        if k.files[f].used && ws.len > 0 && path_within(k.files[f].path, ws) {
+            for g in 0..FILE_PAGES {
+                if k.files[f].pages[g] != 0 { n += 1 }
+            }
+        }
+    }
+    n
+}
+
+/// Write `n` bytes from kernel address `src` for process `i`, creating the file if needed.
+pub fn Kernel.file_write(mut k: Kernel, i: u64, path: Text, off: u64, src: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if off > FILE_PAGES * PAGE || n > FILE_PAGES * PAGE - off { return E_QUOTA }
+    let f = k.file_find(path)
+    if f < MAX_FILES && k.files[f].ro { return E_PERM }
+    // Check the quota for the whole write first, so a refused write changes nothing.
+    let need: u64 = 0
+    if n > 0 {
+        for g in off / PAGE..(off + n - 1) / PAGE + 1 {
+            if f >= MAX_FILES || k.files[f].pages[g] == 0 { need += 1 }
+        }
+    }
+    let limit = k.procs[i].storage_pages
+    let host = k.procs[i].caps & CAP_FS_HOST != 0
+    let used = if host { 0 } else { k.storage_used(k.procs[i].ws) }
+    if need > k.pmm.free || used > limit || need > limit - used { return E_QUOTA }
+    if f >= MAX_FILES { f = k.file_add(path) }
+    if f >= MAX_FILES { return E_QUOTA }
+    let done: u64 = 0
+    while done < n {
+        let at = off + done
+        let g = at / PAGE
+        if k.files[f].pages[g] == 0 { k.files[f].pages[g] = k.page() }
+        let step = std.num.min(n - done, PAGE - at % PAGE)
+        Hal.copy(k.hhdm + k.files[f].pages[g] + at % PAGE, src + done, step)
+        done += step
+    }
+    if off + n > k.files[f].size { k.files[f].size = off + n }
+    n
+}
+
+pub fn Kernel.file_remove(mut k: Kernel, f: u64) needs { std.Unsafe } {
+    for g in 0..FILE_PAGES {
+        if k.files[f].pages[g] != 0 { let _ = k.pmm.release(k.files[f].pages[g]) }
+    }
+    k.files[f] = File {}
+}

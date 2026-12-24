@@ -1,0 +1,63 @@
+namespace kernel
+
+pub const COM1: u16 = 0x3f8
+
+pub fn serial_init() needs { Hal } {
+    Hal.outb(COM1 + 1, 0)
+    Hal.outb(COM1 + 3, 0x80)
+    Hal.outb(COM1, 1)
+    Hal.outb(COM1 + 1, 0)
+    Hal.outb(COM1 + 3, 3)
+    Hal.outb(COM1 + 2, 0xc7)
+    Hal.outb(COM1 + 4, 0x0b)
+    Hal.outb(COM1 + 1, 1)
+}
+
+pub fn put_byte(b: u8) needs { Hal } {
+    // Bounded wait: a missing or stuck UART must not hang the kernel.
+    let spins: u64 = 0
+    while (Hal.inb(COM1 + 5) & 0x20) == 0 && spins < 100_000 { spins += 1 }
+    Hal.outb(COM1, b)
+}
+
+pub fn puts(s: str) needs { Hal } {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\n' { put_byte('\r') }
+        put_byte(b)
+    }
+}
+
+pub fn put_u64(v: u64) needs { Hal } {
+    let digits: [u8; 20] = [0; 20]
+    let n: u64 = 0
+    let rest = v
+    while n == 0 || rest > 0 {
+        digits[n] = '0' + (rest % 10).to_u8()
+        rest = rest / 10
+        n += 1
+    }
+    while n > 0 {
+        n -= 1
+        put_byte(digits[n])
+    }
+}
+
+pub fn put_hex(v: u64) needs { Hal } {
+    puts("0x")
+    let digits = "0123456789abcdef"
+    for i in 0..16u64 { put_byte(digits.byte((v >> (60 - i * 4)) & 15)) }
+}
+
+/// Print a NUL-terminated string at a kernel address, at most 160 bytes.
+pub fn put_cstr(addr: u64) needs { Hal, std.Unsafe } {
+    let i: u64 = 0
+    while i < 160 && load8(addr + i) != 0 {
+        put_byte(load8(addr + i))
+        i += 1
+    }
+}
+
+pub fn put_text(t: Text) needs { Hal } {
+    for i in 0..t.len { put_byte(t.bytes[i]) }
+}

@@ -1,0 +1,265 @@
+namespace bloodos
+
+/// The BloodOS system call ABI, version 1 (docs/syscalls.md). Negative results are errors.
+pub extern service Sys {
+    fn exit(code: u64) = "sys_exit";
+    fn write(data: [u8]) -> i64 = "sys_write";
+    fn read(mut buf: [u8]) -> i64 = "sys_read";
+    fn spawn(spec: [u8]) -> i64 = "sys_spawn";
+    fn wait(pid: u64, nohang: u64) -> i64 = "sys_wait";
+    fn kill(pid: u64) -> i64 = "sys_kill";
+    fn yield_now() -> i64 = "sys_yield";
+    fn sleep(ms: u64) -> i64 = "sys_sleep";
+    fn getpid() -> u64 = "sys_getpid";
+    fn mem(pages: u64) -> i64 = "sys_mem";
+    fn file_read(path: [u8], off: u64, mut buf: [u8]) -> i64 = "sys_file_read";
+    fn file_write(path: [u8], off: u64, data: [u8]) -> i64 = "sys_file_write";
+    fn file_remove(path: [u8]) -> i64 = "sys_file_remove";
+    fn file_list(index: u64, @ptr mut buf: [u8]) -> i64 = "sys_file_list";
+    fn send(pid: u64, data: [u8]) -> i64 = "sys_send";
+    fn recv(mut buf: [u8]) -> i64 = "sys_recv";
+    fn revoke(pid: u64, caps: u64) -> i64 = "sys_revoke";
+    fn proc_info(index: u64, @ptr mut buf: [u8]) -> i64 = "sys_proc_info";
+    fn info(@ptr mut buf: [u8]) -> i64 = "sys_info";
+    fn power(op: u64) -> i64 = "sys_power";
+    fn clock() -> u64 = "sys_clock";
+    fn args(mut buf: [u8]) -> i64 = "sys_args";
+    fn rdtsc() -> u64 = "sys_rdtsc";
+}
+
+pub const CONSOLE: u64 = 1
+pub const SPAWN: u64 = 2
+pub const FS_READ: u64 = 4
+pub const FS_WRITE: u64 = 8
+pub const FS_HOST: u64 = 16
+pub const IPC: u64 = 32
+pub const ADMIN: u64 = 64
+pub const POWER: u64 = 128
+pub const ALL: u64 = 255
+
+pub fn cap_names(caps: u64) -> str {
+    let names: [str; 8] = ["console", "spawn", "fs.read", "fs.write", "fs.host", "ipc", "admin", "power"]
+    let out = ""
+    for i in 0..8u64 {
+        if (caps >> i) & 1 == 1 {
+            if out.len() > 0 { out.push(",") }
+            out.push(names[i])
+        }
+    }
+    if out.len() == 0 { out.push("none") }
+    out
+}
+
+pub fn error_text(code: i64) -> str {
+    match code {
+        -1 => "permission denied"
+        -2 => "not found"
+        -3 => "invalid argument"
+        -4 => "quota exceeded"
+        -5 => "try again"
+        -6 => "bad address"
+        -7 => "no such process"
+        -8 => "no such system call"
+        -9 => "not an executable"
+        _ => "error"
+    }
+}
+
+pub fn print(s: str) needs { Sys } {
+    let b = std.bytes.of_str(s)
+    let at: u64 = 0
+    while at < b.len() {
+        let n = Sys.write(b.view_of()[at..b.len()])
+        if n <= 0 { return }
+        at += n.to_u64()
+    }
+}
+
+pub fn println(s: str) needs { Sys } {
+    print(s)
+    print("\n")
+}
+
+pub fn args() -> Vec<str> needs { Sys } {
+    let buf: [u8; 96] = [0; 96]
+    let n = Sys.args(mut buf)
+    if n <= 0 { return [] }
+    words(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
+}
+
+/// Split on spaces, dropping empty words.
+pub fn words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in s.split(" ") {
+        if w.len() > 0 { out.push(w.clone()) }
+    }
+    out
+}
+
+/// What a new process may do and use. Everything defaults to nothing.
+pub struct Spec {
+    pub path: str
+    pub name: str
+    pub args: str = ""
+    pub workspace: str = ""
+    pub caps: u64 = 0
+    pub pages: u64 = 512
+    pub procs: u64 = 0
+    pub share: u64 = 100
+    pub budget_ms: u64 = 0
+    pub storage_pages: u64 = 0
+}
+
+/// Start a process; returns its pid, or a negative error.
+pub fn spawn(s: Spec) -> i64 needs { Sys } {
+    let m = std.bytes.Bytes.new()
+    m.push_u64_le(s.caps)
+    m.push_u64_le(s.pages)
+    m.push_u64_le(s.procs)
+    m.push_u64_le(s.share)
+    m.push_u64_le(s.budget_ms)
+    m.push_u64_le(s.storage_pages)
+    m.push_u64_le(s.path.len())
+    m.push_u64_le(s.workspace.len())
+    m.push_u64_le(s.args.len())
+    m.push_u64_le(s.name.len())
+    m.push_str(s.path)
+    m.push_str(s.workspace)
+    m.push_str(s.args)
+    m.push_str(s.name)
+    Sys.spawn(m)
+}
+
+pub struct Exit { pub pid: u64, pub code: u64 }
+
+/// Wait for a child (0: any). `.None` when there is none.
+pub fn wait(pid: u64) -> Option<Exit> needs { Sys } {
+    let r = Sys.wait(pid, 0)
+    if r < 0 { return .None }
+    .Some(Exit { pid: r.to_u64() >> 32, code: r.to_u64() & 0xffff_ffff })
+}
+
+/// Whole file, or the error code.
+pub fn read_file(path: str) -> Result<Vec<u8>, i64> needs { Sys } {
+    let out: Vec<u8> = []
+    let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+    while true {
+        let n = Sys.file_read(path, out.len(), mut buf)
+        if n < 0 { return .Err(n) }
+        if n == 0 { return .Ok(move out) }
+        for i in 0..n.to_u64() { out.push(buf[i]) }
+    }
+    .Ok(move out)
+}
+
+/// Replace a file. Returns 0 or an error.
+pub fn write_file(path: str, data: [u8]) -> i64 needs { Sys } {
+    let first = Sys.file_write(path, std.u64.MAX, data)
+    if first < 0 { return first }
+    let at = first.to_u64()
+    while at < data.len() {
+        let n = Sys.file_write(path, at, data[at..data.len()])
+        if n <= 0 { return if n < 0 { n } else { -4 } }
+        at += n.to_u64()
+    }
+    0
+}
+
+pub struct FileInfo { pub path: str, pub size: u64 }
+
+pub fn files() -> Vec<FileInfo> needs { Sys } {
+    let out: Vec<FileInfo> = []
+    let buf: [u8; 112] = [0; 112]
+    let i: u64 = 0
+    let r = Sys.file_list(0, mut buf)
+    while r >= 0 {
+        if r == 1 {
+            let n = word(buf, 1)
+            out.push(FileInfo { path: std.text.from_utf8_lossy(buf[16..16 + n]), size: word(buf, 0) })
+        }
+        i += 1
+        r = Sys.file_list(i, mut buf)
+    }
+    out
+}
+
+/// Little-endian u64 number `i` in a reply buffer.
+pub fn word(b: [u8], i: u64) -> u64 {
+    let v: u64 = 0
+    for k in 0..8u64 { v |= b[i * 8 + k].to_u64() << (k * 8) }
+    v
+}
+
+pub struct ProcInfo {
+    pub pid: u64
+    pub parent: u64
+    pub state: u64
+    pub caps: u64
+    pub pages: u64
+    pub page_quota: u64
+    pub lent_pages: u64
+    pub proc_quota: u64
+    pub lent_procs: u64
+    pub share: u64
+    pub cpu_ms: u64
+    pub budget_ms: u64
+    pub storage_pages: u64
+    pub storage_used: u64
+    pub name: str
+    pub workspace: str
+}
+
+pub fn state_name(s: u64) -> str {
+    match s {
+        1 => "running"
+        2 => "reading"
+        3 => "waiting"
+        4 => "sleeping"
+        5 => "receiving"
+        6 => "exited"
+        _ => "unknown"
+    }
+}
+
+/// Every process this one may see.
+pub fn processes() -> Vec<ProcInfo> needs { Sys } {
+    let out: Vec<ProcInfo> = []
+    let b: [u8; 320] = [0; 320]
+    let i: u64 = 0
+    let r = Sys.proc_info(0, mut b)
+    while r >= 0 {
+        if r == 1 {
+            out.push(ProcInfo {
+                pid: word(b, 0), parent: word(b, 1), state: word(b, 2), caps: word(b, 3), pages: word(b, 4),
+                page_quota: word(b, 5), lent_pages: word(b, 6), proc_quota: word(b, 7), lent_procs: word(b, 8),
+                share: word(b, 9), cpu_ms: word(b, 10), budget_ms: word(b, 11), storage_pages: word(b, 12),
+                storage_used: word(b, 13),
+                name: std.text.from_utf8_lossy(b[128..128 + word(b, 14)]),
+                workspace: std.text.from_utf8_lossy(b[224..224 + word(b, 15)])
+            })
+        }
+        i += 1
+        r = Sys.proc_info(i, mut b)
+    }
+    out
+}
+
+/// Pages and processes this process can still hand to a child.
+pub fn spare() -> (u64, u64) needs { Sys } {
+    let me = Sys.getpid()
+    for p in processes() {
+        if p.pid == me { return (p.page_quota - p.pages - p.lent_pages, p.proc_quota - p.lent_procs) }
+    }
+    (0, 0)
+}
+
+pub struct SysInfo { pub pages: u64, pub free: u64, pub up_ms: u64, pub procs: u64, pub switches: u64, pub syscalls: u64, pub tsc_khz: u64, pub boot_ms: u64 }
+
+pub fn system() -> SysInfo needs { Sys } {
+    let b: [u8; 64] = [0; 64]
+    let _ = Sys.info(mut b)
+    SysInfo {
+        pages: word(b, 0), free: word(b, 1), up_ms: word(b, 2), procs: word(b, 3), switches: word(b, 4),
+        syscalls: word(b, 5), tsc_khz: word(b, 6), boot_ms: word(b, 7)
+    }
+}

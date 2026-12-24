@@ -1,0 +1,7 @@
+namespace spin
+
+/// Burns CPU without ever making a system call: only the timer can take the processor back.
+pub fn main() {
+    let x: u64 = 1
+    while x != 0 { x = x.wrapping_mul(6364136223846793005) | 1 }
+}

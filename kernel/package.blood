@@ -1,0 +1,9 @@
+Package {
+    name: "kernel"
+    entry: "kernel.main"
+    caps: []
+    ffi: Ffi {
+        symbols: ["hal_*"]
+        linux: Link { c_sources: ["tests/host_hal.c"] }
+    }
+}

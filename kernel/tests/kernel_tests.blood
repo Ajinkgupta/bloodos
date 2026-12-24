@@ -1,0 +1,125 @@
+namespace kernel
+
+extern service TestMem {
+    fn alloc(n: u64) -> u64 = "hal_test_alloc";
+    fn free(p: u64) = "hal_test_free";
+}
+
+test "paths stay inside their directory" {
+    assert path_within(Text.of("/agents/a/x"), Text.of("/agents/a"))
+    assert !path_within(Text.of("/agents/ab/x"), Text.of("/agents/a"))
+    assert !path_within(Text.of("/agents/a"), Text.of("/agents/a"))
+    assert !path_within(Text.of("/agents/a/"), Text.of("/agents/a"))
+    assert path_within(Text.of("/x"), Text.of("/"))
+}
+
+test "only canonical paths are accepted" {
+    for good in ["/a", "/a/b.txt", "/a/..b", "/a/...", "/system/bin/sh"] { assert path_ok(Text.of(good)) }
+    for bad in ["", "/", "a", "//", "/a/", "/a//b", "/..", "/a/../b", "/a/.", "/a b", "/a/./b", "/\n"] { assert !path_ok(Text.of(bad)) }
+}
+
+test "access needs the capability and the workspace" {
+    let ws = Text.of("/agents/a")
+    let mine = Text.of("/agents/a/f")
+    let other = Text.of("/agents/b/f")
+    assert may_access(CAP_FS_READ, ws, mine, CAP_FS_READ)
+    assert !may_access(CAP_FS_READ, ws, mine, CAP_FS_WRITE)
+    assert !may_access(CAP_FS_READ | CAP_FS_WRITE, ws, other, CAP_FS_READ)
+    assert may_access(CAP_FS_READ | CAP_FS_HOST, ws, other, CAP_FS_READ)
+    assert !may_access(CAP_FS_READ, Text {}, mine, CAP_FS_READ)
+}
+
+test "a child never gets more than its parent" (seed: u64, mut t: std.Tape) {
+    let p = Proc {
+        state: READY, pid: 2, caps: t.pick(256), pages: t.pick(50), page_quota: 50 + t.pick(100), lent_pages: t.pick(60),
+        proc_quota: t.pick(6), lent_procs: t.pick(6), share: 1 + t.pick(100), storage_pages: t.pick(20), budget_ms: t.pick(3) * 100
+    }
+    let s = Spec { caps: t.pick(256), pages: t.pick(200), procs: t.pick(8), share: t.pick(110), storage: t.pick(30), budget_ms: t.pick(400) }
+    if spawn_check(p, s) == 0 {
+        assert p.caps & CAP_SPAWN != 0 && s.caps & ~p.caps == 0
+        assert p.pages + p.lent_pages + s.pages <= p.page_quota
+        assert p.lent_procs + s.procs + 1 <= p.proc_quota
+        assert p.share == 100 || s.share <= p.share
+        assert s.storage <= p.storage_pages
+        assert p.budget_ms == 0 || (s.budget_ms > 0 && s.budget_ms <= p.budget_ms)
+    }
+}
+
+test "the page allocator never hands out a page twice" (seed: u64) {
+    provide { std.Unsafe, TestMem } {
+        let map = TestMem.alloc(4096)
+        let p = Pmm.init(map, 1000)
+        assert p.alloc() == 0
+        p.add_region(0, 40 * PAGE)
+        p.add_region(100 * PAGE + 5, 300 * PAGE)
+        p.add_region(990 * PAGE, 1000 * PAGE)
+        p.reserve(110 * PAGE, 100)
+        // 1..39, 101..399 without 110, 990..999
+        assert p.usable == 39 + 299 - 1 + 10 && p.free == p.usable
+        let held: [bool; 1000] = [false; 1000]
+        let count: u64 = 0
+        let x = seed * 2 + 1
+        for _ in 0..4000u64 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if (x >> 33) % 5 < 3 {
+                let pa = p.alloc()
+                if pa == 0 {
+                    assert count == p.usable
+                } else {
+                    let n = pa / PAGE
+                    assert !held[n] && n != 0 && n != 110 && (n < 40 || (n > 100 && n < 400) || n >= 990)
+                    held[n] = true
+                    count += 1
+                }
+            } else {
+                let n = (x >> 40) % 1000
+                // Only a held page can be released; reserved pages are never offered here.
+                if held[n] {
+                    assert p.release(n * PAGE)
+                    held[n] = false
+                    count -= 1
+                    assert !p.release(n * PAGE)
+                }
+            }
+            assert p.free == p.usable - count
+        }
+        assert !p.release(5000 * PAGE) && !p.release(3)
+        TestMem.free(map)
+    }
+}
+
+test "page tables map, translate and refuse" {
+    provide { std.Unsafe, TestMem, Hal } {
+        // A small physical memory: page n lives at base + n * PAGE, so base plays the direct map.
+        let base = TestMem.alloc(64 * PAGE)
+        Hal.zero(base, 64 * PAGE)
+        let root = PAGE
+        let next: u64 = 2
+        let va: u64 = 0x1234_5678_9000
+        let level = map_user(base, root, va, 40 * PAGE, PTE_W | PTE_NX)
+        while level != 0 {
+            assert level < 4
+            add_table(base, root, va, level, next * PAGE)
+            next += 1
+            level = map_user(base, root, va, 40 * PAGE, PTE_W | PTE_NX)
+        }
+        assert next == 5
+        assert user_pa(base, root, va + 7, true) == 40 * PAGE + 7
+        assert user_pa(base, root, va + PAGE, false) == 0
+        assert user_pa(base, root, USER_TOP, false) == 0
+        assert user_pa(base, root, std.u64.MAX, false) == 0
+        assert map_user(base, root, va, 41 * PAGE, PTE_NX) == 9
+        assert map_user(base, root, va + PAGE, 41 * PAGE, PTE_W) == 9
+        assert map_user(base, root, USER_TOP, 41 * PAGE, PTE_NX) == 9
+        assert map_user(base, root, va + PAGE, 41 * PAGE, PTE_NX) == 0
+        assert user_pa(base, root, va + PAGE, false) == 41 * PAGE
+        assert user_pa(base, root, va + PAGE, true) == 0
+        TestMem.free(base)
+    }
+}
+
+test "giving away CPU budget keeps limits and unlimited apart" {
+    assert budget_after(0, 200) == 0
+    assert budget_after(500, 200) == 300
+    assert budget_after(200, 200) == 1
+}

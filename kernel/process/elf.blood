@@ -1,0 +1,57 @@
+namespace kernel
+
+pub fn Kernel.file_load(k: Kernel, f: u64, off: u64, n: u64, dst: u64) needs { Hal, std.Unsafe } {
+    let done: u64 = 0
+    while done < n {
+        let at = off + done
+        let step = std.num.min(n - done, PAGE - at % PAGE)
+        if k.files[f].base != 0 {
+            Hal.copy(dst + done, k.files[f].base + at, step)
+        } else {
+            let page = k.files[f].pages[at / PAGE]
+            if page == 0 { Hal.zero(dst + done, step) } else { Hal.copy(dst + done, k.hhdm + page + at % PAGE, step) }
+        }
+        done += step
+    }
+}
+
+/// Map a static x86_64 ELF from file `f` into process `i`. Returns the entry point, or 0.
+/// Every field is untrusted: ranges are checked before any arithmetic that could overflow.
+pub fn Kernel.load_elf(mut k: Kernel, i: u64, f: u64) -> u64 needs { Hal, std.Unsafe } {
+    let size = k.files[f].size
+    if size < 64 { return 0 }
+    let h = k.scratch
+    k.file_load(f, 0, 64, h)
+    if load32(h) != 0x464c457f || load8(h + 4) != 2 || load8(h + 5) != 1 { return 0 }
+    if load16(h + 16) != 2 || load16(h + 18) != 62 || load16(h + 54) != 56 { return 0 }
+    let entry = load64(h + 24)
+    let phoff = load64(h + 32)
+    let phnum = load16(h + 56)
+    if entry >= USER_TOP || phnum == 0 || phnum > 16 || phoff > size || phnum * 56 > size - phoff { return 0 }
+    for n in 0..phnum {
+        k.file_load(f, phoff + n * 56, 56, h)
+        if load32(h) == 1 {
+            let flags = load32(h + 4)
+            let off = load64(h + 8)
+            let va = load64(h + 16)
+            let fsz = load64(h + 32)
+            let msz = load64(h + 40)
+            if fsz > msz || off > size || fsz > size - off { return 0 }
+            if va < PAGE || va >= HEAP_BASE || msz > HEAP_BASE - va { return 0 }
+            let pte: u64 = 0
+            if flags & 2 != 0 { pte |= PTE_W }
+            if flags & 1 == 0 { pte |= PTE_NX }
+            let page = va - va % PAGE
+            while page < va + msz {
+                // A writable and executable segment is refused by map_user.
+                let mem = k.map_page(i, page, pte)
+                if mem == 0 { return 0 }
+                let from = std.num.max(page, va)
+                let to = std.num.min(page + PAGE, va + fsz)
+                if from < to { k.file_load(f, off + (from - va), to - from, mem + (from - page)) }
+                page += PAGE
+            }
+        }
+    }
+    entry
+}

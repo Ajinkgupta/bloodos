@@ -1,0 +1,8 @@
+timeout: 0
+serial: yes
+
+/BloodOS
+    protocol: limine
+    path: boot():/boot/bloodos.elf
+    cmdline: @CMDLINE@
+@MODULES@

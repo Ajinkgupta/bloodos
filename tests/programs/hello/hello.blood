@@ -1,0 +1,8 @@
+namespace hello
+
+pub fn main() {
+    provide { bloodos.Sys } {
+        bloodos.println("Hello from user mode, pid ${bloodos.Sys.getpid()}")
+        for a in bloodos.args() { bloodos.println("  arg: $a") }
+    }
+}

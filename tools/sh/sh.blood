@@ -1,0 +1,136 @@
+namespace sh
+
+/// Read a line, echoing it. Backspace and Ctrl-C work; other control bytes are ignored.
+priv fn read_line() -> str needs { bloodos.Sys } {
+    let line: Vec<u8> = []
+    let b: [u8; 1] = [0]
+    while true {
+        if bloodos.Sys.read(mut b) != 1 { return "" }
+        let c = b[0]
+        if c == '\r' || c == '\n' {
+            bloodos.print("\n")
+            return std.text.from_utf8_lossy(line)
+        }
+        if c == 3 {
+            bloodos.print("^C\n")
+            return ""
+        }
+        if (c == 8 || c == 127) && line.len() > 0 {
+            line.truncate(line.len() - 1)
+            bloodos.print("\x08 \x08")
+        }
+        if c >= ' ' && c < 127 && line.len() < 200 {
+            line.push(c)
+            let _ = bloodos.Sys.write(b)
+        }
+    }
+    ""
+}
+
+/// `a` as an absolute path.
+priv fn full(a: str) -> str { if a.starts_with("/") { a.clone() } else { "/$a" } }
+
+priv fn report(what: str, r: i64) needs { bloodos.Sys } {
+    if r < 0 { bloodos.println("$what: ${bloodos.error_text(r)}") }
+}
+
+priv fn run_program(w: Vec<str>, background: bool) needs { bloodos.Sys } {
+    let path = if w[0].contains("/") { full(w[0]) } else { "/system/bin/${w[0]}" }
+    let rest: Vec<str> = []
+    for i in 1..w.len() { rest.push(w[i].clone()) }
+    let room = bloodos.spare()
+    let pid = bloodos.spawn(bloodos.Spec {
+        path, name: w[0].clone(), args: std.text.join(rest, " "), caps: bloodos.ALL,
+        pages: room.0 / 2, procs: room.1 / 2, storage_pages: room.0
+    })
+    if pid < 0 {
+        if pid == -2 { bloodos.println("${w[0]}: unknown command, try help") } else { report(w[0], pid) }
+        return
+    }
+    if background {
+        bloodos.println("[$pid]")
+        return
+    }
+    if bloodos.wait(pid.to_u64()) is .Some(e) {
+        if e.code != 0 { bloodos.println("${w[0]}: exit ${e.code}") }
+    }
+}
+
+priv fn pad(s: str, n: u64) -> str {
+    let out = s.clone()
+    while out.len() < n { out.push(" ") }
+    out
+}
+
+priv fn ps() needs { bloodos.Sys } {
+    bloodos.println("PID  PARENT  STATE      CPU ms  MEM KiB  NAME")
+    for p in bloodos.processes() {
+        bloodos.println("${pad("${p.pid}", 5)}${pad("${p.parent}", 8)}${pad(bloodos.state_name(p.state), 11)}${pad("${p.cpu_ms}", 8)}${pad("${p.pages * 4}", 9)}${p.name}")
+    }
+}
+
+priv fn status() needs { bloodos.Sys } {
+    let s = bloodos.system()
+    bloodos.println("SYSTEM    online, booted in ${s.boot_ms} ms")
+    bloodos.println("UPTIME    ${s.up_ms / 1000} s")
+    bloodos.println("MEMORY    ${(s.pages - s.free) / 256} MiB used of ${s.pages / 256} MiB")
+    bloodos.println("PROCESSES ${s.procs}")
+    bloodos.println("SWITCHES  ${s.switches}   SYSCALLS ${s.syscalls}")
+}
+
+priv fn help() needs { bloodos.Sys } {
+    bloodos.println("status            system summary")
+    bloodos.println("ps                processes")
+    bloodos.println("ls                files")
+    bloodos.println("cat FILE          print a file")
+    bloodos.println("write FILE TEXT   replace a file")
+    bloodos.println("rm FILE           delete a file")
+    bloodos.println("kill PID          end a process and its children")
+    bloodos.println("reboot, shutdown")
+    bloodos.println("PROGRAM [ARGS] [&]  run from /system/bin, & for background")
+}
+
+priv fn command(w: Vec<str>, line: str) needs { bloodos.Sys } {
+    let one = if w.len() > 1 { w[1].clone() } else { "" }
+    match w[0] {
+        "help" => help()
+        "status" => status()
+        "ps" => ps()
+        "ls" => {
+            for f in bloodos.files() { bloodos.println("${pad("${f.size}", 9)}${f.path}") }
+        }
+        "cat" => {
+            match bloodos.read_file(full(one)) {
+                .Ok(d) => bloodos.print(std.text.from_utf8_lossy(d))
+                .Err(e) => report(one, e)
+            }
+        }
+        "write" => {
+            let at = (line.find(one) ?? 0) + one.len()
+            report(one, bloodos.write_file(full(one), "${line[at..line.len()].trim()}\n"))
+        }
+        "rm" => report(one, bloodos.Sys.file_remove(full(one)))
+        "kill" => report(one, bloodos.Sys.kill(std.num.parse_u64(one) ?? 0))
+        "reboot" => report("reboot", bloodos.Sys.power(1))
+        "shutdown" => report("shutdown", bloodos.Sys.power(0))
+        _ => {
+            let bg = w[w.len() - 1] == "&"
+            let v = w.clone()
+            if bg { v.truncate(v.len() - 1) }
+            if v.len() > 0 { run_program(v, bg) }
+        }
+    }
+}
+
+pub fn main() {
+    provide { bloodos.Sys } {
+        bloodos.println("\nBloodOS shell. Type help.")
+        while true {
+            while bloodos.Sys.wait(0, 1) > 0 {}
+            bloodos.print("bloodos:~$ ")
+            let line = read_line()
+            let w = bloodos.words(line)
+            if w.len() > 0 { command(w, line) }
+        }
+    }
+}

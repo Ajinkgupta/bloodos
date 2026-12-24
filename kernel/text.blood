@@ -1,0 +1,57 @@
+namespace kernel
+
+pub const TEXT_MAX: u64 = 96
+
+/// A short string stored inline. The kernel has no heap, so names and paths are bounded.
+@derive(Copy)
+pub struct Text {
+    pub len: u64 = 0
+    pub bytes: [u8; 96] = [0; 96]
+}
+
+pub fn Text.of(s: str) -> Text {
+    let t = Text {}
+    for i in 0..s.len() {
+        if i < TEXT_MAX {
+            t.bytes[i] = s.byte(i)
+            t.len = i + 1
+        }
+    }
+    t
+}
+
+pub fn Text.same(a: Text, b: Text) -> bool {
+    if a.len != b.len { return false }
+    for i in 0..a.len {
+        if a.bytes[i] != b.bytes[i] { return false }
+    }
+    true
+}
+
+/// `path` is inside directory `dir` (strictly below it). `/agents/a` does not contain `/agents/ab/x`.
+pub fn path_within(path: Text, dir: Text) -> bool {
+    if dir.len == 1 && dir.bytes[0] == '/' { return path.len > 1 }
+    if path.len <= dir.len + 1 { return false }
+    for i in 0..dir.len {
+        if path.bytes[i] != dir.bytes[i] { return false }
+    }
+    path.bytes[dir.len] == '/'
+}
+
+/// Canonical absolute path: printable, no empty, `.` or `..` components, no trailing slash.
+pub fn path_ok(p: Text) -> bool {
+    if p.len < 2 || p.bytes[0] != '/' { return false }
+    let start: u64 = 1
+    for i in 1..p.len + 1 {
+        if i == p.len || p.bytes[i] == '/' {
+            let n = i - start
+            if n == 0 { return false }
+            if n == 1 && p.bytes[start] == '.' { return false }
+            if n == 2 && p.bytes[start] == '.' && p.bytes[start + 1] == '.' { return false }
+            start = i + 1
+        } else {
+            if p.bytes[i] <= ' ' || p.bytes[i] > '~' { return false }
+        }
+    }
+    true
+}

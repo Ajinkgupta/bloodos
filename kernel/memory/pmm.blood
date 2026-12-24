@@ -1,0 +1,104 @@
+namespace kernel
+
+pub const PAGE: u64 = 4096
+
+/// Physical page allocator: one bit per page, 1 = not available.
+@derive(Copy)
+pub struct Pmm {
+    pub map: u64 = 0
+    pub pages: u64 = 0
+    pub usable: u64 = 0
+    pub free: u64 = 0
+    pub hint: u64 = 0
+}
+
+/// `map` must point at `pages / 8` writable bytes, rounded up to 8. Everything starts reserved.
+pub fn Pmm.init(map: u64, pages: u64) -> Pmm needs { std.Unsafe } {
+    for w in 0..(pages + 63) / 64 { store64(map + w * 8, std.u64.MAX) }
+    Pmm { map, pages }
+}
+
+priv fn Pmm.taken(p: Pmm, page: u64) -> bool needs { std.Unsafe } {
+    (load64(p.map + page / 64 * 8) >> (page % 64)) & 1 == 1
+}
+
+/// Hand whole pages inside [base, base+len) to the allocator. Page 0 stays reserved: 0 means "none".
+pub fn Pmm.add_region(mut p: Pmm, base: u64, len: u64) needs { std.Unsafe } {
+    let first = (base + PAGE - 1) / PAGE
+    let end = (base + len) / PAGE
+    if first == 0 { first = 1 }
+    if end > p.pages { end = p.pages }
+    for page in first..end {
+        if p.taken(page) {
+            let w = p.map + page / 64 * 8
+            store64(w, load64(w) & ~(1u64 << (page % 64)))
+            p.usable += 1
+            p.free += 1
+        }
+    }
+}
+
+/// Remove pages from the pool for good (used for the bitmap itself).
+pub fn Pmm.reserve(mut p: Pmm, base: u64, len: u64) needs { std.Unsafe } {
+    for page in base / PAGE..(base + len + PAGE - 1) / PAGE {
+        if page < p.pages && !p.taken(page) {
+            let w = p.map + page / 64 * 8
+            store64(w, load64(w) | (1u64 << (page % 64)))
+            p.usable -= 1
+            p.free -= 1
+        }
+    }
+}
+
+/// Physical address of a free page, or 0. The contents are NOT cleared.
+pub fn Pmm.alloc(mut p: Pmm) -> u64 needs { std.Unsafe } {
+    if p.free == 0 { return 0 }
+    let words = (p.pages + 63) / 64
+    for step in 0..words {
+        let w = (p.hint + step) % words
+        let bits = load64(p.map + w * 8)
+        if bits != std.u64.MAX {
+            for b in 0..64u64 {
+                if (bits >> b) & 1 == 0 {
+                    store64(p.map + w * 8, bits | (1u64 << b))
+                    p.free -= 1
+                    p.hint = w
+                    return (w * 64 + b) * PAGE
+                }
+            }
+        }
+    }
+    0
+}
+
+/// Returns false for a bad address or a double free, and changes nothing.
+pub fn Pmm.release(mut p: Pmm, pa: u64) -> bool needs { std.Unsafe } {
+    let page = pa / PAGE
+    if pa % PAGE != 0 || page == 0 || page >= p.pages || !p.taken(page) { return false }
+    let w = p.map + page / 64 * 8
+    store64(w, load64(w) & ~(1u64 << (page % 64)))
+    p.free += 1
+    if page / 64 < p.hint { p.hint = page / 64 }
+    true
+}
+
+/// Integrity check run at every boot: distinct pages, no aliasing, exact accounting.
+pub fn Pmm.self_test(mut p: Pmm, hhdm: u64) -> bool needs { std.Unsafe } {
+    let before = p.free
+    let got: [u64; 64] = [0; 64]
+    for i in 0..64u64 {
+        got[i] = p.alloc()
+        if got[i] == 0 || got[i] % PAGE != 0 { return false }
+        store64(hhdm + got[i], 0xb100d000 + i)
+        store64(hhdm + got[i] + PAGE - 8, ~i)
+    }
+    if p.free != before - 64 { return false }
+    for i in 0..64u64 {
+        if load64(hhdm + got[i]) != 0xb100d000 + i { return false }
+        if load64(hhdm + got[i] + PAGE - 8) != ~i { return false }
+    }
+    for i in 0..64u64 {
+        if !p.release(got[i]) { return false }
+    }
+    !p.release(got[0]) && !p.release(got[1] + 8) && p.free == before
+}

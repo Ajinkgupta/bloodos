@@ -1,0 +1,348 @@
+namespace kernel
+
+pub fn main() {
+    provide { Hal, std.Unsafe } {
+        if Hal.panic_info(0) != 0 { report_panic() }
+        let start = Hal.rdtsc()
+        serial_init()
+        puts("\nHello from BloodOS\n[kernel] version ")
+        puts(VERSION)
+        puts(" x86_64\n")
+        let k = Kernel { procs: [Proc {}; 32], files: [File {}; 64], rx: [0; 256] }
+        k.boot_memory()
+        k.boot_timer()
+        k.boot_modules()
+        if cmdline_is("test-panic") {
+            puts("[kernel] deliberate page fault\n")
+            let _ = Hal.break_test(0xdead000)
+        }
+        if cmdline_is("test-trap") {
+            puts("[kernel] deliberate bounds trap\n")
+            put_byte(k.rx[Hal.features() | 256])
+        }
+        k.boot_init()
+        k.boot_ms = (Hal.rdtsc() - start) / k.tsc_khz
+        puts("[kernel] ready in ")
+        put_u64(k.boot_ms)
+        puts(" ms\n")
+        k.run()
+    }
+}
+
+priv fn stop(why: str) needs { Hal } {
+    puts("[kernel] cannot boot: ")
+    puts(why)
+    puts("\n")
+    Hal.halt()
+}
+
+/// Exact match of the bootloader command line. Boot tests use it to select a fault.
+priv fn cmdline_is(want: str) -> bool needs { Hal, std.Unsafe } {
+    let r = Hal.boot_info(3)
+    if r == 0 { return false }
+    let s = load64(r + 8)
+    for i in 0..want.len() {
+        if load8(s + i) != want.byte(i) { return false }
+    }
+    load8(s + want.len()) == 0
+}
+
+priv fn Kernel.boot_memory(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let hh = Hal.boot_info(0)
+    let mm = Hal.boot_info(1)
+    if hh == 0 || mm == 0 || Hal.boot_info(4) != 0 { stop("bootloader did not provide the Limine protocol, revision 3") }
+    k.hhdm = load64(hh + 8)
+    k.root = Hal.read_cr3() & 0x000f_ffff_ffff_f000
+    // The bootloader leaves the direct map executable. Data must never be code.
+    for e in 256..511u64 {
+        let slot = k.hhdm + k.root + e * 8
+        if load64(slot) & PTE_P != 0 { store64(slot, load64(slot) | PTE_NX) }
+    }
+    Hal.write_cr3(k.root)
+    let count = load64(mm + 8)
+    let list = load64(mm + 16)
+    let top: u64 = 0
+    puts("[memory] map:\n")
+    for i in 0..count {
+        let e = load64(list + i * 8)
+        let base = load64(e)
+        let len = load64(e + 8)
+        let kind = load64(e + 16)
+        puts("  ")
+        put_hex(base)
+        puts(" + ")
+        put_hex(len)
+        puts(match kind {
+            0 => " usable\n"
+            2 => " ACPI reclaimable\n"
+            3 => " ACPI NVS\n"
+            4 => " bad\n"
+            5 => " bootloader\n"
+            6 => " kernel and modules\n"
+            7 => " framebuffer\n"
+            _ => " reserved\n"
+        })
+        if kind == 0 && base + len > top { top = base + len }
+    }
+    let pages = top / PAGE
+    let bytes = (pages + 63) / 64 * 8
+    let home: u64 = 0
+    for i in 0..count {
+        let e = load64(list + i * 8)
+        if home == 0 && load64(e + 16) == 0 && load64(e) >= PAGE && load64(e + 8) >= bytes + PAGE { home = load64(e) }
+    }
+    if home == 0 { stop("no room for the page bitmap") }
+    k.pmm = Pmm.init(k.hhdm + home, pages)
+    for i in 0..count {
+        let e = load64(list + i * 8)
+        if load64(e + 16) == 0 { k.pmm.add_region(load64(e), load64(e + 8)) }
+    }
+    k.pmm.reserve(home, bytes)
+    puts("[memory] usable ")
+    put_u64(k.pmm.usable * PAGE / 1_048_576)
+    puts(" MiB, allocator self-test ")
+    if !k.pmm.self_test(k.hhdm) { stop("FAILED") }
+    puts("ok\n")
+    k.scratch = k.hhdm + k.page()
+    let cr4 = Hal.features()
+    puts("[cpu] W^X on, SMEP ")
+    puts(if (cr4 >> 20) & 1 == 1 { "on" } else { "absent" })
+    puts(", SMAP ")
+    puts(if (cr4 >> 21) & 1 == 1 { "on\n" } else { "absent\n" })
+}
+
+/// PIC on vectors 32..47, only the timer and COM1 unmasked; PIT at HZ; TSC measured against it.
+priv fn Kernel.boot_timer(mut k: Kernel) needs { Hal, std.Unsafe } {
+    Hal.outb(0x20, 0x11)
+    Hal.outb(0xa0, 0x11)
+    Hal.outb(0x21, 32)
+    Hal.outb(0xa1, 40)
+    Hal.outb(0x21, 4)
+    Hal.outb(0xa1, 2)
+    Hal.outb(0x21, 1)
+    Hal.outb(0xa1, 1)
+    Hal.outb(0x21, 0xee)
+    Hal.outb(0xa1, 0xff)
+    let div: u64 = 1_193_182 / HZ
+    Hal.outb(0x43, 0x34)
+    Hal.outb(0x40, (div & 255).to_u8())
+    Hal.outb(0x40, (div >> 8).to_u8())
+    while k.ticks < 1 { k.irqs(Hal.idle()) }
+    let t0 = Hal.rdtsc()
+    while k.ticks < 6 { k.irqs(Hal.idle()) }
+    k.tsc_khz = std.num.max((Hal.rdtsc() - t0) / (5 * 1000 / HZ), 1)
+    puts("[timer] ")
+    put_u64(HZ)
+    puts(" Hz, TSC ")
+    put_u64(k.tsc_khz / 1000)
+    puts(" MHz\n")
+}
+
+priv fn Kernel.boot_modules(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let r = Hal.boot_info(2)
+    if r == 0 { stop("no boot modules") }
+    let count = load64(r + 8)
+    for i in 0..count {
+        let m = load64(load64(r + 16) + i * 8)
+        let name = load64(m + 32)
+        let n: u64 = 0
+        while n < TEXT_MAX && load8(name + n) != 0 { n += 1 }
+        let path = text_at(name, n)
+        if path_ok(path) && k.file_find(path) == MAX_FILES {
+            let f = k.file_add(path)
+            if f < MAX_FILES {
+                k.files[f].ro = true
+                k.files[f].base = load64(m + 8)
+                k.files[f].size = load64(m + 16)
+            }
+        }
+    }
+    puts("[fs] ")
+    put_u64(count)
+    puts(" boot files\n")
+}
+
+priv fn Kernel.boot_init(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let s = Spec {
+        caps: CAP_ALL, pages: k.pmm.free, procs: MAX_PROCS - 1, storage: k.pmm.free,
+        path: Text.of("/system/bin/init"), name: Text.of("init")
+    }
+    if k.spawn(MAX_PROCS, s) != 1 { stop("cannot start /system/bin/init") }
+}
+
+/// Acknowledge and handle IRQ lines from a mask.
+priv fn Kernel.irqs(mut k: Kernel, mask: u64) needs { Hal } {
+    if mask & 1 != 0 { k.ticks += 1 }
+    if mask & 16 != 0 {
+        let n: u64 = 0
+        while (Hal.inb(COM1 + 5) & 1) != 0 && n < 256 {
+            let b = Hal.inb(COM1)
+            let next = (k.rx_head + 1) % 256
+            if next != k.rx_tail {
+                k.rx[k.rx_head] = b
+                k.rx_head = next
+            }
+            n += 1
+        }
+    }
+    if mask & 0x11 != 0 { Hal.outb(0x20, 0x20) }
+    // Two lines noted in one mask were both in service: acknowledge the second as well.
+    if mask & 0x11 == 0x11 { Hal.outb(0x20, 0x20) }
+}
+
+/// Whether a blocked process should run its system call again.
+priv fn Kernel.can_wake(k: Kernel, i: u64) -> bool {
+    match k.procs[i].state {
+        2 => k.rx_head != k.rx_tail
+        4 => k.ticks >= k.procs[i].wake
+        5 => k.procs[i].mail_count > 0
+        3 => {
+            for j in 0..MAX_PROCS {
+                if k.procs[j].state == ZOMBIE && k.procs[j].parent == k.procs[i].pid { return true }
+            }
+            false
+        }
+        _ => false
+    }
+}
+
+/// CPU share: a process that has used its part of the current window waits for the next one.
+priv fn Kernel.throttled(mut k: Kernel, i: u64) -> bool {
+    if k.procs[i].share >= 100 { return false }
+    let now = k.ticks / WINDOW
+    let allowance = k.procs[i].share * k.tsc_khz * (WINDOW * 1000 / HZ) / 100
+    // A tick is coarse, so a process can overrun its part. The excess counts against later windows.
+    let paid = allowance * (now - k.procs[i].window)
+    let used = k.procs[i].window_cycles
+    k.procs[i].window_cycles = if used > paid { used - paid } else { 0 }
+    k.procs[i].window = now
+    k.procs[i].window_cycles >= allowance
+}
+
+/// Round-robin choice after the last process that ran, or MAX_PROCS.
+priv fn Kernel.pick(mut k: Kernel) -> u64 needs { Hal, std.Unsafe } {
+    for step in 1..MAX_PROCS + 1 {
+        let i = (k.last + step) % MAX_PROCS
+        if k.can_wake(i) {
+            let slept = k.procs[i].state == BLOCK_SLEEP
+            k.procs[i].state = READY
+            if !slept { let _ = k.syscall(i) }
+        }
+        if k.procs[i].state == READY && !k.throttled(i) { return i }
+    }
+    MAX_PROCS
+}
+
+/// The kernel's only loop: choose a process, run it until it traps, handle the event.
+priv fn Kernel.run(mut k: Kernel) needs { Hal, std.Unsafe } {
+    while k.procs[0].state != ZOMBIE {
+        let i = k.pick()
+        if i == MAX_PROCS {
+            k.irqs(Hal.idle())
+        } else {
+            k.last = i
+            k.switches += 1
+            // Fast path: stay on this process until the timer fires or it stops being ready.
+            let again = true
+            while again {
+                let t0 = Hal.rdtsc()
+                let vec = Hal.enter(k.procs[i].frame, k.procs[i].root)
+                let spent = Hal.rdtsc() - t0
+                k.procs[i].cycles += spent
+                k.procs[i].window_cycles += spent
+                again = k.event(i, vec)
+            }
+        }
+    }
+    puts("[kernel] init exited\n")
+    Hal.halt()
+}
+
+/// Returns whether process `i` may keep the CPU.
+priv fn Kernel.event(mut k: Kernel, i: u64, vec: u64) -> bool needs { Hal, std.Unsafe } {
+    let p = k.procs[i]
+    if vec >= 32 && vec < 48 {
+        k.irqs(1u64 << (vec - 32))
+    } else if vec != 256 {
+        k.report_fault(i, vec)
+        k.destroy(i, 128 + vec)
+        return false
+    }
+    if p.budget_ms > 0 && p.cycles / k.tsc_khz >= p.budget_ms {
+        puts("[kernel] ")
+        put_text(p.name)
+        puts(" killed: CPU budget spent\n")
+        k.destroy(i, 152)
+        return false
+    }
+    if vec != 256 { return vec != 32 }
+    k.syscalls += 1
+    let yielded = load64(p.frame + F_RAX * 8) == 7
+    let _ = k.syscall(i)
+    k.procs[i].state == READY && !yielded && !k.throttled(i)
+}
+
+priv fn Kernel.report_fault(k: Kernel, i: u64, vec: u64) needs { Hal, std.Unsafe } {
+    let p = k.procs[i]
+    puts("[kernel] ")
+    put_text(p.name)
+    puts(" (pid ")
+    put_u64(p.pid)
+    puts(") killed: ")
+    puts(exception_name(vec))
+    puts(" at ")
+    put_hex(load64(p.frame + F_RIP * 8))
+    if vec == 14 {
+        puts(" address ")
+        put_hex(Hal.read_cr2())
+    }
+    puts("\n")
+}
+
+pub fn exception_name(vec: u64) -> str {
+    match vec {
+        0 => "divide error"
+        1 => "debug"
+        2 => "NMI"
+        3 => "breakpoint"
+        6 => "invalid opcode"
+        7 => "FPU unavailable"
+        8 => "double fault"
+        12 => "stack fault"
+        13 => "protection fault"
+        14 => "page fault"
+        16 => "FPU error"
+        17 => "alignment check"
+        18 => "machine check"
+        19 => "SIMD error"
+        0x101 => "integer overflow"
+        0x102 => "division by zero"
+        0x103 => "shift out of bounds"
+        0x104 => "index out of bounds"
+        0x105 => "assertion failed"
+        _ => "unexpected exception"
+    }
+}
+
+/// Runs on the panic stack after a fault or a failed Blood check inside the kernel.
+priv fn report_panic() needs { Hal, std.Unsafe } {
+    let vec = Hal.panic_info(1)
+    puts("\n*** KERNEL PANIC: ")
+    puts(exception_name(vec))
+    puts(" ***\n  vector ")
+    put_hex(vec)
+    puts(" error ")
+    put_hex(Hal.panic_info(2))
+    puts("\n  rip    ")
+    put_hex(Hal.panic_info(3))
+    puts(" rsp   ")
+    put_hex(Hal.panic_info(4))
+    puts("\n  cr2    ")
+    put_hex(Hal.panic_info(5))
+    if Hal.panic_info(6) != 0 {
+        puts("\n  in     ")
+        put_cstr(Hal.panic_info(6))
+    }
+    puts("\n  system halted\n")
+    Hal.halt()
+}
