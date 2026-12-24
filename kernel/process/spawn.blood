@@ -10,7 +10,11 @@ pub struct Spec {
     pub storage: u64 = 0
     pub path: Text = Text {}
     pub ws: Text = Text {}
-    pub args: Text = Text {}
+    /// Kernel address and length of the arguments.
+    pub args_at: u64 = 0
+    pub args_len: u64 = 0
+    /// Terminal for the child; 0 keeps the parent's.
+    pub tty: u64 = 0
     pub name: Text = Text {}
     pub net: Text = Text {}
 }
@@ -55,9 +59,19 @@ pub fn Kernel.spawn(mut k: Kernel, by: u64, s: Spec) -> u64 needs { Hal, std.Uns
     k.procs[i] = Proc {
         state: ZOMBIE, pid, parent, lender: parent, caps: s.caps, page_quota: s.pages,
         proc_quota: s.procs, share: s.share, budget_ms: s.budget_ms, storage_pages: s.storage,
-        name: s.name, ws: s.ws, args: s.args, net: s.net, heap: HEAP_BASE
+        name: s.name, ws: s.ws, net: s.net, heap: HEAP_BASE
     }
-    let entry = k.build(i, f)
+    k.procs[i].tty = if s.tty != 0 { s.tty } else if by < MAX_PROCS { k.procs[by].tty } else { 0 }
+    let ready = true
+    if s.args_len > 0 {
+        let page = k.proc_page(i)
+        if page == 0 { ready = false } else {
+            Hal.copy(k.hhdm + page, s.args_at, s.args_len)
+            k.procs[i].args = k.hhdm + page
+            k.procs[i].args_len = s.args_len
+        }
+    }
+    let entry = if ready { k.build(i, f) } else { 0 }
     if entry == 0 {
         k.release_memory(i)
         k.procs[i] = Proc {}

@@ -17,7 +17,9 @@ pub const CAP_POWER: u64 = 128
 pub const CAP_NET: u64 = 256
 /// Send and receive raw Ethernet frames. Only the network service holds this.
 pub const CAP_NET_RAW: u64 = 512
-pub const CAP_ALL: u64 = 1023
+/// Show the screen, read keyboard and mouse, and own terminals.
+pub const CAP_SCREEN: u64 = 1024
+pub const CAP_ALL: u64 = 2047
 
 pub const SERVICE_NET: u64 = 1
 pub const SERVICES: u64 = 4

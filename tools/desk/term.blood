@@ -1,0 +1,57 @@
+namespace desk
+
+pub const COLS: u64 = 80
+pub const ROWS: u64 = 25
+priv const KEEP: u64 = 500
+
+/// A plain text terminal: printable characters, newline, backspace, carriage return.
+pub struct Term {
+    pub lines: Vec<Vec<u8>>
+    pub col: u64 = 0
+    /// Lines scrolled back from the end.
+    pub back: u64 = 0
+    /// Inside an escape sequence, which is skipped.
+    esc: bool = false
+}
+
+pub fn Term.new() -> Term { Term { lines: [[]] } }
+
+priv fn Term.newline(mut t: Term) {
+    t.lines.push([])
+    t.col = 0
+    if t.lines.len() > KEEP + 100 {
+        let keep: Vec<Vec<u8>> = []
+        for i in 100..t.lines.len() { keep.push(t.lines[i].clone()) }
+        t.lines = move keep
+    }
+}
+
+pub fn Term.put(mut t: Term, data: [u8]) {
+    for i in 0..data.len() {
+        let b = data[i]
+        if t.esc {
+            if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') { t.esc = false }
+        } else if b == 27 { t.esc = true } else if b == 10 { t.newline() } else if b == 13 { t.col = 0 } else if b == 8 {
+            if t.col > 0 { t.col -= 1 }
+        } else if b >= 32 && b & 0xc0 != 0x80 {
+            // One cell per character: the first byte of a longer one shows as "?".
+            if t.col == COLS { t.newline() }
+            let last = t.lines.len() - 1
+            let c = if b < 127 { b } else { '?' }
+            if t.col < t.lines[last].len() { t.lines[last][t.col] = c } else { t.lines[last].push(c) }
+            t.col += 1
+        }
+    }
+    t.back = 0
+}
+
+/// First line shown.
+pub fn Term.top(t: Term) -> u64 {
+    let n = t.lines.len()
+    if n <= ROWS { 0 } else { n - ROWS - std.num.min(t.back, n - ROWS) }
+}
+
+pub fn Term.scroll(mut t: Term, up: bool) {
+    let most = if t.lines.len() > ROWS { t.lines.len() - ROWS } else { 0 }
+    if up { t.back = std.num.min(t.back + ROWS / 2, most) } else { t.back = if t.back > ROWS / 2 { t.back - ROWS / 2 } else { 0 } }
+}

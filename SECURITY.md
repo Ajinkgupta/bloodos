@@ -1,6 +1,6 @@
 # Security
 
-BloodOS 0.1.0 has not been independently reviewed. Do not use it to contain untrusted code in production.
+BloodOS 0.2.0 has not been independently reviewed. Do not use it to contain untrusted code in production.
 
 Its https support uses a TLS library that is unaudited and pre-alpha. Do not send secrets through it.
 

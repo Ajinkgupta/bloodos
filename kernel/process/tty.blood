@@ -1,0 +1,141 @@
+namespace kernel
+
+pub const MAX_TTYS: u64 = 8
+
+/// A terminal shown by another process instead of the serial line. Processes name it by a number
+/// that is never used twice, so a program left over from a closed window cannot reach a new one.
+@derive(Copy)
+pub struct Tty {
+    pub id: u64 = 0
+    pub owner: u64 = 0
+    /// One page of output waiting for the owner.
+    pub page: u64 = 0
+    pub out_at: u64 = 0
+    pub out_len: u64 = 0
+    pub keys: [u8; 256] = [0; 256]
+    pub key_at: u64 = 0
+    pub key_len: u64 = 0
+}
+
+/// Slot of terminal `id`, or MAX_TTYS when it is closed.
+pub fn Kernel.tty_find(k: Kernel, id: u64) -> u64 {
+    for t in 0..MAX_TTYS {
+        if id != 0 && k.ttys[t].id == id { return t }
+    }
+    MAX_TTYS
+}
+
+pub fn Kernel.tty_open(mut k: Kernel, i: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_SCREEN == 0 { return E_PERM }
+    for t in 0..MAX_TTYS {
+        if k.ttys[t].id == 0 {
+            let page = k.page()
+            if page == 0 { return E_QUOTA }
+            k.next_tty += 1
+            k.ttys[t] = Tty { id: k.next_tty, owner: k.procs[i].pid, page: k.hhdm + page }
+            return k.next_tty
+        }
+    }
+    E_QUOTA
+}
+
+pub fn Kernel.tty_drop(mut k: Kernel, t: u64) needs { std.Unsafe } {
+    let _ = k.pmm.release(k.ttys[t].page - k.hhdm)
+    k.ttys[t] = Tty {}
+}
+
+/// Terminal `id` if process `i` owns it.
+pub fn Kernel.tty_mine(k: Kernel, i: u64, id: u64) -> u64 {
+    let t = k.tty_find(id)
+    if t < MAX_TTYS && k.ttys[t].owner == k.procs[i].pid { t } else { MAX_TTYS }
+}
+
+pub fn Kernel.tty_close(mut k: Kernel, i: u64, id: u64) -> u64 needs { std.Unsafe } {
+    let t = k.tty_mine(i, id)
+    if t == MAX_TTYS { return E_NOENT }
+    k.tty_drop(t)
+    0
+}
+
+/// Output for the owner: tty_read(id, buf, len) -> bytes
+pub fn Kernel.tty_read(mut k: Kernel, i: u64, id: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let t = k.tty_mine(i, id)
+    if t == MAX_TTYS { return E_NOENT }
+    let n = std.num.min(std.num.min(len, k.ttys[t].out_len), PAGE - k.ttys[t].out_at)
+    if !k.copy_out(i, buf, n, k.ttys[t].page + k.ttys[t].out_at) { return E_FAULT }
+    k.ttys[t].out_at = (k.ttys[t].out_at + n) % PAGE
+    k.ttys[t].out_len -= n
+    n
+}
+
+/// Keys from the owner: tty_write(id, buf, len) -> bytes that fitted
+pub fn Kernel.tty_write(mut k: Kernel, i: u64, id: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let t = k.tty_mine(i, id)
+    if t == MAX_TTYS { return E_NOENT }
+    let n = std.num.min(len, 256 - k.ttys[t].key_len)
+    if !k.copy_in(i, buf, n, k.scratch) { return E_FAULT }
+    for j in 0..n {
+        k.ttys[t].keys[(k.ttys[t].key_at + k.ttys[t].key_len) % 256] = load8(k.scratch + j)
+        k.ttys[t].key_len += 1
+    }
+    n
+}
+
+/// A program prints: as much as fits, or it waits until the owner has read some.
+pub fn Kernel.tty_print(mut k: Kernel, i: u64, ptr: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let t = k.tty_find(k.procs[i].tty)
+    if t == MAX_TTYS { return E_NOENT }
+    if len == 0 { return 0 }
+    if k.ttys[t].out_len == PAGE {
+        k.procs[i].state = BLOCK_PRINT
+        return 0
+    }
+    let at = (k.ttys[t].out_at + k.ttys[t].out_len) % PAGE
+    let n = std.num.min(std.num.min(len, PAGE - k.ttys[t].out_len), PAGE - at)
+    if !k.copy_in(i, ptr, n, k.ttys[t].page + at) { return E_FAULT }
+    k.ttys[t].out_len += n
+    n
+}
+
+/// A program reads keys, waiting for the first.
+pub fn Kernel.tty_keys(mut k: Kernel, i: u64, ptr: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    let t = k.tty_find(k.procs[i].tty)
+    if t == MAX_TTYS { return E_NOENT }
+    if len == 0 { return 0 }
+    if k.ttys[t].key_len == 0 {
+        k.procs[i].state = BLOCK_READ
+        return 0
+    }
+    let n = std.num.min(len, k.ttys[t].key_len)
+    for j in 0..n { store8(k.scratch + j, k.ttys[t].keys[(k.ttys[t].key_at + j) % 256]) }
+    if !k.copy_out(i, ptr, n, k.scratch) { return E_FAULT }
+    k.ttys[t].key_at = (k.ttys[t].key_at + n) % 256
+    k.ttys[t].key_len -= n
+    n
+}
+
+/// Whether a process waiting to print (or, with `keys`, to read) should try again.
+pub fn Kernel.tty_ready(k: Kernel, i: u64, keys: bool) -> bool {
+    let t = k.tty_find(k.procs[i].tty)
+    if t == MAX_TTYS { return true }
+    if keys { k.ttys[t].key_len > 0 } else { k.ttys[t].out_len < PAGE }
+}
+
+/// What event() reports to the process showing the screen: 4 input, 8 terminal output.
+pub fn Kernel.screen_events(k: Kernel, i: u64) -> u64 {
+    if k.procs[i].caps & CAP_SCREEN == 0 { return 0 }
+    let pid = k.procs[i].pid
+    let r: u64 = if k.screen.owner == pid && k.screen.head != k.screen.tail { 4 } else { 0 }
+    for t in 0..MAX_TTYS {
+        if k.ttys[t].id != 0 && k.ttys[t].owner == pid && k.ttys[t].out_len > 0 { r |= 8 }
+    }
+    r
+}
+
+/// The process is gone: its terminals close and the screen is free again.
+pub fn Kernel.screen_release(mut k: Kernel, pid: u64) needs { std.Unsafe } {
+    for t in 0..MAX_TTYS {
+        if k.ttys[t].id != 0 && k.ttys[t].owner == pid { k.tty_drop(t) }
+    }
+    if k.screen.owner == pid { k.screen.owner = 0 }
+}

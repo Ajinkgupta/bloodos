@@ -1,0 +1,120 @@
+namespace kernel
+
+/// Where the screen appears in the one process that holds it.
+pub const SCREEN_BASE: u64 = 0x20_0000_0000
+
+/// The bootloader's framebuffer, and raw keyboard and mouse bytes for whoever shows it.
+@derive(Copy)
+pub struct Screen {
+    pub ok: bool = false
+    pub pa: u64 = 0
+    pub width: u64 = 0
+    pub height: u64 = 0
+    pub pitch: u64 = 0
+    pub owner: u64 = 0
+    pub ps2: bool = false
+    /// Each entry is a byte, plus 256 when it came from the mouse.
+    pub keys: [u16; 256] = [0; 256]
+    pub head: u64 = 0
+    pub tail: u64 = 0
+}
+
+pub fn Kernel.screen_init(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let r = Hal.boot_info(5)
+    if r == 0 || load64(r + 8) == 0 { return }
+    let f = load64(load64(r + 16))
+    let s = Screen { pa: load64(f) - k.hhdm, width: load64(f + 8), height: load64(f + 16), pitch: load64(f + 24) }
+    // Only the usual layout: 32 bits, blue lowest. Anything else is left dark.
+    let plain = load16(f + 32) == 32 && load8(f + 36) == 16 && load8(f + 38) == 8 && load8(f + 40) == 0
+    let sane = s.width >= 640 && s.width <= 8192 && s.height >= 400 && s.height <= 8192 && s.pitch >= s.width * 4 && s.pitch <= 65536
+    if !plain || !sane || s.pa % PAGE != 0 { return }
+    s.ok = true
+    k.screen = s
+    k.ps2_init()
+    puts("[screen] ")
+    put_u64(s.width)
+    puts("x")
+    put_u64(s.height)
+    puts(if k.screen.ps2 { ", keyboard and mouse\n" } else { ", no keyboard\n" })
+}
+
+priv fn ps2_wait(bit: u8, want: u8) -> bool needs { Hal } {
+    for _ in 0..100_000u64 {
+        if Hal.inb(0x64) & bit == want { return true }
+    }
+    false
+}
+priv fn ps2_command(c: u8) needs { Hal } {
+    let _ = ps2_wait(2, 0)
+    Hal.outb(0x64, c)
+}
+priv fn ps2_data(b: u8) needs { Hal } {
+    let _ = ps2_wait(2, 0)
+    Hal.outb(0x60, b)
+}
+priv fn ps2_answer() -> u8 needs { Hal } { if ps2_wait(1, 1) { Hal.inb(0x60) } else { 0 } }
+
+priv fn Kernel.ps2_init(mut k: Kernel) needs { Hal } {
+    // All ones: nothing answers at this port.
+    if Hal.inb(0x64) == 0xff { return }
+    ps2_command(0xad)
+    ps2_command(0xa7)
+    let n: u64 = 0
+    while Hal.inb(0x64) & 1 != 0 && n < 64 {
+        let _ = Hal.inb(0x60)
+        n += 1
+    }
+    ps2_command(0x20)
+    let config = ps2_answer()
+    ps2_command(0x60)
+    // Both interrupts on, both clocks running, scan codes translated to set 1.
+    ps2_data(config & ~0x30u8 | 0x43)
+    ps2_command(0xae)
+    ps2_command(0xa8)
+    for b in [0xf6u8, 0xf4u8] {
+        ps2_command(0xd4)
+        ps2_data(b)
+        let _ = ps2_answer()
+    }
+    Hal.outb(0x21, Hal.inb(0x21) & ~6u8)
+    Hal.outb(0xa1, Hal.inb(0xa1) & ~0x10u8)
+    k.screen.ps2 = true
+}
+
+/// Empty the controller. Bytes are kept only while a process shows the screen.
+pub fn Kernel.ps2_irq(mut k: Kernel) needs { Hal } {
+    let n: u64 = 0
+    while n < 64 {
+        let st = Hal.inb(0x64)
+        if st & 1 == 0 { return }
+        let b = Hal.inb(0x60).to_u16() | if st & 0x20 != 0 { 256 } else { 0 }
+        let next = (k.screen.head + 1) % 256
+        if k.screen.owner != 0 && next != k.screen.tail {
+            k.screen.keys[k.screen.head] = b
+            k.screen.head = next
+        }
+        n += 1
+    }
+}
+
+/// Map the screen into process `i`. The pages belong to the device: they are not charged, never
+/// freed, and system calls refuse to read or write through them.
+pub fn Kernel.screen_map(mut k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
+    let root = k.procs[i].root
+    for n in 0..(k.screen.pitch * k.screen.height + PAGE - 1) / PAGE {
+        let va = SCREEN_BASE + n * PAGE
+        let left: u64 = 4
+        let done = false
+        while !done {
+            // Write-combining, as the bootloader set up the page attribute table.
+            let r = map_user(k.hhdm, root, va, k.screen.pa + n * PAGE, PTE_W | PTE_NX | PTE_DEV | 0x88)
+            if r == 0 { done = true } else {
+                let table = if r == 9 || left == 0 { 0 } else { k.proc_page(i) }
+                if table == 0 { return false }
+                add_table(k.hhdm, root, va, r, table)
+                left -= 1
+            }
+        }
+    }
+    true
+}

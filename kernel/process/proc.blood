@@ -10,12 +10,14 @@ pub const BLOCK_SLEEP: u64 = 4
 pub const BLOCK_RECV: u64 = 5
 pub const ZOMBIE: u64 = 6
 pub const BLOCK_EVENT: u64 = 7
+pub const BLOCK_PRINT: u64 = 8
 
 pub const STACK_PAGES: u64 = 64
 pub const HEAP_BASE: u64 = 0x10_0000_0000
 pub const MAIL_SLOTS: u64 = 8
 /// Longest message. A mail page holds: sequence (0 = empty), length, sender, data.
 pub const MESSAGE_MAX: u64 = 4064
+pub const ARGS_MAX: u64 = 1024
 pub const NEVER: u64 = 0xffff_ffff_ffff_ffff
 /// CPU shares are enforced over this many ticks.
 pub const WINDOW: u64 = 10
@@ -67,7 +69,11 @@ pub struct Proc {
     pub window_cycles: u64 = 0
     pub name: Text = Text {}
     pub ws: Text = Text {}
-    pub args: Text = Text {}
+    /// Kernel page holding the arguments; 0 when there are none.
+    pub args: u64 = 0
+    pub args_len: u64 = 0
+    /// Terminal it prints to; 0 is the serial line.
+    pub tty: u64 = 0
     /// Destinations the network service may open for this process.
     pub net: Text = Text {}
 }
@@ -165,6 +171,9 @@ pub fn Kernel.release_memory(mut k: Kernel, i: u64) needs { Hal, std.Unsafe } {
         if k.procs[i].mail[m] != 0 { let _ = k.pmm.release(k.procs[i].mail[m] - k.hhdm) }
         k.procs[i].mail[m] = 0
     }
+    if k.procs[i].args != 0 { let _ = k.pmm.release(k.procs[i].args - k.hhdm) }
+    k.screen_release(k.procs[i].pid)
+    k.procs[i].args = 0
     k.procs[i].root = 0
     k.procs[i].frame = 0
     k.procs[i].pages = 0

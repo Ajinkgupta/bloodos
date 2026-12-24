@@ -32,7 +32,8 @@ version is pinned in the `Makefile`; expect upgrades to break the build.
 | Part | Language | Why |
 |---|---|---|
 | `kernel/arch/x86_64/*.S` | assembly | CPU setup, trap entry and exit, port I/O, `memcpy` |
-| `sdk/runtime/start.S` | assembly | `syscall` instruction |
+| `sdk/runtime/start.S` | assembly | `syscall` instruction, copying pixels to the screen |
+| `tools/desk/font.blood` | data (BSD-2-Clause) | Spleen 8x16 font by Frederic Cambus |
 | `third_party/tls` | Blood | TLS 1.3 client from the Blood 0.0.22 source, fetched by `make toolchain`. Unaudited |
 | `third_party/ca.pem` | data | Mozilla root certificates from the curl project, pinned by SHA-256 |
 | `sdk/runtime/rt.c` | C | `malloc` and the few symbols beneath Blood's own allocator, user programs only |

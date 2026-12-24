@@ -32,7 +32,18 @@ VirtIO disk and network cards, found through PCI ports, legacy interface. Disk r
 Numbers a device returns are range-checked, but there is no IOMMU: the devices are trusted.
 See [storage](storage.md) and [networking](network.md).
 
-## Known limits of 0.1.0
+## Screen
+
+The kernel does not draw. It maps the bootloader's framebuffer into the one process that asks with the
+`screen` capability, and passes it raw keyboard and mouse bytes; nobody else sees keystrokes. That process
+is `tools/desk`. It opens terminals, which are byte queues in the kernel, and starts shells in them. A
+program's output goes to the terminal it was started in. Terminal numbers are never reused, so a program
+left from a closed window cannot reach a new one. Device pages are never charged, freed or reachable
+through system calls. If the desktop dies, init starts it again; its windows are lost.
+
+Only the desktop itself has windows so far: other programs run inside a terminal.
+
+## Known limits of 0.2.0
 
 One CPU. No GPU, no model access. No priorities.
 No protection from speculative-execution attacks. Legacy PIC and PIT only. Not independently

@@ -5,7 +5,8 @@ priv fn read_line() -> str needs { bloodos.Sys } {
     let line: Vec<u8> = []
     let b: [u8; 1] = [0]
     while true {
-        if bloodos.Sys.read(mut b) != 1 { return "" }
+        // The window was closed.
+        if bloodos.Sys.read(mut b) != 1 { bloodos.Sys.exit(0) }
         let c = b[0]
         if c == '\r' || c == '\n' {
             bloodos.print("\n")
@@ -19,7 +20,7 @@ priv fn read_line() -> str needs { bloodos.Sys } {
             line.truncate(line.len() - 1)
             bloodos.print("\x08 \x08")
         }
-        if c >= ' ' && c < 127 && line.len() < 200 {
+        if c >= ' ' && c < 127 && line.len() < 1000 {
             line.push(c)
             let _ = bloodos.Sys.write(b)
         }

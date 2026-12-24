@@ -4,6 +4,8 @@ pub const PTE_P: u64 = 1
 pub const PTE_W: u64 = 2
 pub const PTE_U: u64 = 4
 pub const PTE_NX: u64 = 0x8000_0000_0000_0000
+/// Software bit: device memory, not owned by the page allocator.
+pub const PTE_DEV: u64 = 512
 const PTE_ADDR: u64 = 0x000f_ffff_ffff_f000
 /// First address user mode may not map. The page below it is left out as well, so a `syscall`
 /// on the last user page can never leave a non-canonical return address.
@@ -30,6 +32,7 @@ pub fn user_pa(hhdm: u64, root: u64, va: u64, write: bool) -> u64 needs { std.Un
     if slot == 0 { return 0 }
     let e = load64(slot)
     if e & (PTE_P | PTE_U) != PTE_P | PTE_U { return 0 }
+    if e & PTE_DEV != 0 { return 0 }
     if write && e & PTE_W == 0 { return 0 }
     (e & PTE_ADDR) + va % PAGE
 }
@@ -77,7 +80,7 @@ pub fn free_space(mut pmm: Pmm, hhdm: u64, root: u64) -> u64 needs { std.Unsafe 
                         if e1 & PTE_P != 0 {
                             for d in 0..512u64 {
                                 let leaf = load64(hhdm + (e1 & PTE_ADDR) + d * 8)
-                                if leaf & PTE_P != 0 && pmm.release(leaf & PTE_ADDR) { n += 1 }
+                                if leaf & PTE_P != 0 && leaf & PTE_DEV == 0 && pmm.release(leaf & PTE_ADDR) { n += 1 }
                             }
                             if pmm.release(e1 & PTE_ADDR) { n += 1 }
                         }

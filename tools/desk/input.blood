@@ -1,0 +1,87 @@
+namespace desk
+
+/// Special keys, above any character.
+pub const KEY_PAGE_UP: u64 = 1001
+pub const KEY_PAGE_DOWN: u64 = 1002
+pub const KEY_SWITCH: u64 = 1003
+
+/// Turns raw PS/2 bytes into characters (US layout) and mouse movement.
+pub struct Input {
+    shift: bool = false
+    ctrl: bool = false
+    alt: bool = false
+    caps: bool = false
+    extended: bool = false
+    packet: [u8; 3] = [0; 3]
+    got: u64 = 0
+}
+
+priv const PLAIN: str = "\0\x1b1234567890-=\x7f\tqwertyuiop[]\r\0asdfghjkl;'`\0\\zxcvbnm,./\0*\0 "
+priv const SHIFTED: str = "\0\x1b!@#$%^&*()_+\x7f\tQWERTYUIOP{}\r\0ASDFGHJKL:\"~\0|ZXCVBNM<>?\0*\0 "
+
+/// A character or KEY_ code, 0 for nothing.
+pub fn Input.key(mut n: Input, b: u8) -> u64 {
+    if b == 0xe0 || b == 0xe1 {
+        n.extended = true
+        return 0
+    }
+    let ext = n.extended
+    n.extended = false
+    let up = b & 0x80 != 0
+    let code = (b & 0x7f).to_u64()
+    match code {
+        42 | 54 => {
+            if !ext { n.shift = !up }
+            return 0
+        }
+        29 => {
+            n.ctrl = !up
+            return 0
+        }
+        56 => {
+            n.alt = !up
+            return 0
+        }
+        58 => {
+            if !up { n.caps = !n.caps }
+            return 0
+        }
+        _ => {}
+    }
+    if up { return 0 }
+    if ext {
+        return match code {
+            73 => KEY_PAGE_UP
+            81 => KEY_PAGE_DOWN
+            28 => 13
+            53 => 47
+            _ => 0
+        }
+    }
+    if code == 15 && n.alt { return KEY_SWITCH }
+    if code >= PLAIN.len() { return 0 }
+    let c = if n.shift { SHIFTED.byte(code) } else { PLAIN.byte(code) }
+    if n.caps {
+        if c >= 'a' && c <= 'z' { c -= 32 } else if c >= 'A' && c <= 'Z' { c += 32 }
+    }
+    if n.ctrl { c = if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') { c & 31 } else { 0 } }
+    if n.alt { 0 } else { c.to_u64() }
+}
+
+@derive(Copy)
+pub struct Move { pub dx: i64, pub dy: i64, pub left: bool }
+
+pub fn Input.mouse(mut n: Input, b: u8) -> Option<Move> {
+    // Bit 3 of the first byte is always set: use it to find the start again after a lost byte.
+    if n.got == 0 && b & 8 == 0 { return .None }
+    n.packet[n.got] = b
+    n.got += 1
+    if n.got < 3 { return .None }
+    n.got = 0
+    let f = n.packet[0]
+    let dx = n.packet[1].to_i64() - if f & 0x10 != 0 { 256 } else { 0 }
+    let dy = n.packet[2].to_i64() - if f & 0x20 != 0 { 256 } else { 0 }
+    // Overflow bits: the distance is meaningless.
+    if f & 0xc0 != 0 { return .Some(Move { dx: 0, dy: 0, left: f & 1 != 0 }) }
+    .Some(Move { dx, dy: 0 - dy, left: f & 1 != 0 })
+}

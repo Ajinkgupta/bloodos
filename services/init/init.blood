@@ -5,6 +5,10 @@ pub fn main() {
     provide { bloodos.Sys } {
         let shell: i64 = 0
         let net: i64 = 0
+        let desk: i64 = 0
+        // Whether the machine has a screen; asking does not take it.
+        let none: [u8; 1] = [0]
+        let screen = bloodos.Sys.screen(mut none) >= 0
         let card = bloodos.Sys.mac() >= 0
         while true {
             // Before the shell, which takes nearly all the memory that is left.
@@ -15,11 +19,22 @@ pub fn main() {
                 let r = if net > 0 { bloodos.Sys.service_set(bloodos.SERVICE_NET, net.to_u64()) } else { net }
                 if r < 0 { bloodos.println("init: cannot start the network: ${bloodos.error_text(r)}") }
             }
+            if screen && desk <= 0 {
+                let room = bloodos.spare()
+                desk = bloodos.spawn(bloodos.Spec {
+                    path: "/system/bin/desk", name: "desk", caps: bloodos.ALL, pages: room.0 / 2, procs: 14,
+                    storage_pages: room.0 / 2, net: "*"
+                })
+                if desk < 0 {
+                    bloodos.println("init: cannot start the desktop: ${bloodos.error_text(desk)}")
+                    let _ = bloodos.Sys.sleep(1000)
+                }
+            }
             if shell <= 0 {
                 let room = bloodos.spare()
                 shell = bloodos.spawn(bloodos.Spec {
                     path: "/system/bin/sh", name: "sh", caps: bloodos.ALL,
-                    pages: room.0 - room.0 / 16, procs: 28, storage_pages: room.0, net: "*"
+                    pages: room.0 - room.0 / 16, procs: if screen { 13 } else { 28 }, storage_pages: room.0, net: "*"
                 })
                 if shell < 0 {
                     bloodos.println("init: cannot start the shell: ${bloodos.error_text(shell)}")
@@ -28,6 +43,10 @@ pub fn main() {
             }
             if bloodos.wait(0) is .Some(e) {
                 if e.pid == shell.to_u64() { shell = 0 }
+                if screen && e.pid == desk.to_u64() {
+                    desk = 0
+                    let _ = bloodos.Sys.sleep(300)
+                }
                 if card && e.pid == net.to_u64() {
                     bloodos.println("init: network service ended (${e.code}), starting it again")
                     let _ = bloodos.Sys.sleep(500)

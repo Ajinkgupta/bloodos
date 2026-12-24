@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Boot BloodOS in QEMU and drive it over the serial console, as a user would.
 
-    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench] [disk] [crash] [net] [https]     (default: all, two at a time)
+    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench] [disk] [crash] [net] [https] [gui]     (default: all, two at a time)
 """
-import concurrent.futures, hashlib, http.server, os, pathlib, random, re, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
+import concurrent.futures, hashlib, http.server, json, os, pathlib, random, re, socket, ssl, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OVMF = os.environ.get("OVMF", "/usr/share/ovmf/OVMF.fd")
 
 
 class VM:
-    def __init__(self, iso, *extra, memory="256", nic="none"):
+    def __init__(self, iso, *extra, memory="256", nic="none", vga="none"):
         self.p = subprocess.Popen(
             ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", memory, "-cdrom", str(ROOT / iso),
-             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", nic, "-no-reboot", *extra],
+             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", nic, "-vga", vga, "-no-reboot", *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.text, self.at = "", 0
         threading.Thread(target=self._pump, daemon=True).start()
@@ -445,7 +445,136 @@ def https():
     return "valid certificate accepted; wrong host, untrusted, expired and cut connections refused; robots.txt obeyed"
 
 
-CASES = {"https": https, "disk": disk, "crash": crash, "net": net, "bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
+class Eyes:
+    """Reads the screen like a person: finds the characters of the system font in a screenshot."""
+
+    def __init__(self, vm, d):
+        self.path = f"{d}/shot.ppm"
+        for _ in range(100):
+            if os.path.exists(f"{d}/qmp"):
+                break
+            time.sleep(0.05)
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(f"{d}/qmp")
+        self.io = s.makefile("rw")
+        self.io.readline()
+        self.ask("qmp_capabilities")
+        words = [int(w, 16) for w in re.findall(r"0x[0-9a-f]+", (ROOT / "tools/desk/font.blood").read_text())]
+        self.font = {b"".join(w.to_bytes(8, "little") for w in words[i * 2:i * 2 + 2]): chr(32 + i) for i in range(95)}
+
+    def ask(self, command, **arguments):
+        self.io.write(json.dumps({"execute": command, "arguments": arguments}) + "\n")
+        self.io.flush()
+        while True:
+            answer = json.loads(self.io.readline())
+            if "return" in answer or "error" in answer:
+                assert "return" in answer, answer
+                return
+
+    def shot(self):
+        self.ask("screendump", filename=self.path)
+        data = pathlib.Path(self.path).read_bytes()
+        self.w, self.h = map(int, data.split(b"\n", 3)[1].split())
+        self.px = data.split(b"\n", 3)[3]
+
+    def text(self, x, y, cols, rows, step=16):
+        """Characters of a grid whose top left corner is (x, y)."""
+        self.shot()
+        lines = []
+        for r in range(rows):
+            line = ""
+            for c in range(cols):
+                cell = [[self.px[((y + r * step + v) * self.w + x + c * 8 + u) * 3 + 1] > 128 for u in range(8)] for v in range(16)]
+                line += self.font.get(bytes(sum(on << (7 - u) for u, on in enumerate(row)) for row in cell), "\0")
+            lines.append(line.rstrip())
+        return "\n".join(lines)
+
+    def wait(self, pattern, *grid, timeout=10, **kw):
+        end = time.time() + timeout
+        while not re.search(pattern, seen := self.text(*grid, **kw), re.M):
+            assert time.time() < end, f"no {pattern!r} on the screen:\n{seen}"
+            time.sleep(0.2)
+
+    def type(self, s):
+        names = {" ": "spc", "\n": "ret", "/": "slash", ".": "dot", "-": "minus"}
+        for c in s:
+            keys = ["shift", c.lower()] if c.isupper() else [names.get(c, c)]
+            self.ask("send-key", keys=[{"type": "qcode", "data": k} for k in keys])
+            time.sleep(0.12)
+
+    def click(self, x, y, to=None):
+        def go(dx, dy):
+            while dx or dy:
+                a, b = (max(-100, min(100, v)) for v in (dx, dy))
+                self.ask("input-send-event", events=[{"type": "rel", "data": {"axis": k, "value": v}} for k, v in (("x", a), ("y", b))])
+                dx, dy = dx - a, dy - b
+                time.sleep(0.03)
+
+        def button(down):
+            self.ask("input-send-event", events=[{"type": "btn", "data": {"button": "left", "down": down}}])
+            time.sleep(0.1)
+
+        go(-self.w - 200, -self.h - 200)
+        go(x, y)
+        button(True)
+        if to:
+            go(to[0] - x, to[1] - y)
+        button(False)
+
+
+def gui():
+    """Use the desktop with a keyboard and mouse, reading the result off the screen."""
+    with tempfile.TemporaryDirectory() as d:
+        vm = VM("build/bloodos.iso", "-qmp", f"unix:{d}/qmp,server,nowait", vga="std")
+        try:
+            eyes = Eyes(vm, d)
+            vm.expect(r"\[screen\] 1280x800, keyboard and mouse", 25)
+            vm.expect(r"^bloodos:~\$ ")
+            shell = (49, 64, 80, 25)
+            eyes.wait(r"^bloodos:~\$$|^bloodos:~\$ ", *shell)
+            eyes.type("write /tmp/Note seen on screen\ncat /tmp/Note\n")
+            eyes.wait(r"^seen on screen$", *shell)
+            # The serial shell is another process: it sees the file, not the window's text.
+            assert "seen on screen" not in vm.text
+            vm.run("cat /tmp/Note", "^seen on screen$")
+            desk = lambda: int(vm.run("ps", r"^(\d+) .* desk$")[0].group(1))
+            pid = desk()
+            # Drag the window by its title, open the system view from the menu, close the terminal.
+            eyes.click(300, 44, to=(500, 144))
+            eyes.wait(r"^seen on screen$", 249, 164, 80, 25)
+            eyes.click(40, 784)
+            eyes.click(60, 689)
+            eyes.wait(r"^\d+ +\w+ +\d+ +\d+ +desk$", 83, 92, 64, 20, step=18)
+            before = vm.run("ps", r"^(\d+) +" + str(pid) + r" .* sh$")[0].group(1)
+            eyes.click(885, 144)
+            end = time.time() + 3
+            while True:
+                start = vm.at
+                vm.run("ps", r" desk$")
+                if not re.search(rf"^{before} ", vm.text[start:], re.M):
+                    break
+                assert time.time() < end, "closing the window left its shell:" + vm.text[start:]
+            # Only one process may hold the screen, and one that dies gives everything back.
+            vm.run("desk", "no screen: try again")
+            vm.run("status", r"MEMORY +\d+ MiB")
+            used = []
+            for _ in range(3):
+                pid = desk()
+                vm.run(f"kill {pid}")
+                # The old picture stays until the new desktop draws, so wait for the process first.
+                end = time.time() + 5
+                while (start := vm.at, vm.run("ps"))[1] and not re.search(rf"^(?!{pid} )\d+ +1 +waiting.* desk$", vm.text[start:], re.M):
+                    assert time.time() < end, "the desktop did not come back"
+                    time.sleep(0.1)
+                eyes.wait(r"^bloodos:~\$", *shell)
+                used.append(int(vm.run("status", r"^MEMORY +(\d+) MiB")[0].group(1)))
+            assert max(used) - min(used) <= 1, f"memory in use grows: {used}"
+            return "typing, windows, menu and restart work; text read off the screen"
+        finally:
+            vm.close()
+
+
+CASES = {"gui": gui, "https": https, "disk": disk, "crash": crash, "net": net, "bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
 names = sys.argv[1:] or list(CASES)
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(2) as pool:

@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.2.0
+
+- A desktop: windows, terminals, file and system views, keyboard and mouse. `make gui`, or `make web` in a browser.
+- System call ABI 3: screen, input and terminals. Program arguments may be 1024 bytes long.
 
 - `https`, experimental: `net get` and the new `scrape` command, with certificate checks that cannot be turned off.
 - `hash`: SHA-256 and BLAKE3 of files.

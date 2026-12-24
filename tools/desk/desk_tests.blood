@@ -1,0 +1,66 @@
+namespace desk
+
+test "rectangles" {
+    let a = Rect { x: 0, y: 0, w: 10, h: 10 }
+    assert a.cut(Rect { x: 5, y: -5, w: 10, h: 10 }) == Rect { x: 5, y: 0, w: 5, h: 5 }
+    assert a.cut(Rect { x: 10, y: 0, w: 5, h: 5 }).w == 0
+    assert a.join(Rect { x: -2, y: 8, w: 2, h: 5 }) == Rect { x: -2, y: 0, w: 12, h: 13 }
+}
+
+test "drawing stays inside the canvas and its limit" (seed: u64, mut t: std.Tape) {
+    let c = Canvas.new(40, 30)
+    let keep = Rect { x: 5, y: 6, w: 20, h: 10 }
+    c.limit(keep)
+    for _ in 0..20u64 {
+        let x = t.pick(100).to_i64() - 50
+        let y = t.pick(100).to_i64() - 50
+        c.fill(Rect { x, y, w: t.pick(60).to_i64(), h: t.pick(60).to_i64() }, 1)
+        c.text(x, y, "Ay\u{e9}\u{4e2d}", 2, 9)
+    }
+    for y in 0..30i64 {
+        for x in 0..40i64 {
+            if !keep.has(x, y) { assert c.px[(y * 40 + x).to_u64()] == 0 }
+        }
+    }
+}
+
+test "the terminal follows what programs print" {
+    let t = Term.new()
+    t.put(std.bytes.of_str("ab\x08 \x08c\r\nx\x1b[31my\n"))
+    assert std.text.from_utf8_lossy(t.lines[0]) == "ac" && std.text.from_utf8_lossy(t.lines[1]) == "xy"
+    for _ in 0..2000u64 { t.put(std.bytes.of_str("line\n")) }
+    assert t.lines.len() <= 600
+    t.scroll(true)
+    let up = t.top()
+    t.scroll(false)
+    assert t.top() > up && t.top() + ROWS == t.lines.len()
+}
+
+test "any output is safe to show" (seed: u64, mut t: std.Tape) {
+    let term = Term.new()
+    for _ in 0..8u64 {
+        let b: Vec<u8> = []
+        for _ in 0..t.pick(120) { b.push(t.pick(256).to_u8()) }
+        term.put(b)
+        assert term.col <= COLS && term.top() < term.lines.len()
+        for l in term.lines { assert l.len() <= COLS }
+    }
+}
+
+test "keys and mouse" {
+    let n = Input {}
+    assert n.key(30) == 97
+    let _ = n.key(42)
+    assert n.key(30) == 65 && n.key(3) == 64
+    let _ = n.key(170)
+    let _ = n.key(29)
+    assert n.key(46) == 3
+    let _ = n.key(157)
+    assert n.key(158) == 0 && n.key(57) == 32 && n.key(28) == 13 && n.key(14) == 127
+    let _ = n.key(0xe0)
+    assert n.key(73) == KEY_PAGE_UP
+    // A stray byte first, then left button, 5 right, 3 up.
+    assert n.mouse(0).is_none() && n.mouse(9).is_none() && n.mouse(5).is_none()
+    let .Some(m) = n.mouse(3) else { assert false; return }
+    assert m.dx == 5 && m.dy == -3 && m.left
+}

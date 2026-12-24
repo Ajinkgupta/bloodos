@@ -19,13 +19,14 @@ request req_memmap,  0x67cf3d9d378a806f, 0xe304acdfc50c3c62
 request req_modules, 0x3e7e279702be32af, 0xca1c4f3bd1280cee
     .quad 0, 0
 request req_cmdline, 0x4b161536e598651e, 0xb390ad4a2f1f303a
+request req_screen,  0x9d5827dcd881dd75, 0xa3148604f6fab11b
     .balign 8
     .quad 0xadc0e0531bb10d03, 0x9572709f31764c62
 
 .text
 .global hal_boot_info
 hal_boot_info:
-    cmp $4, %rdi
+    cmp $5, %rdi
     ja 9f
     lea 1f(%rip), %rax
     movslq (%rax,%rdi,4), %rdx
@@ -40,4 +41,5 @@ hal_boot_info:
     .long req_modules_response - 1b
     .long req_cmdline_response - 1b
     .long base_revision + 16 - 1b
+    .long req_screen_response - 1b
 .section .note.GNU-stack, "", @progbits

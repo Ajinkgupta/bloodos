@@ -8,7 +8,7 @@ pub fn main() {
         puts("\nHello from BloodOS\n[kernel] version ")
         puts(VERSION)
         puts(" x86_64\n")
-        let k = Kernel { procs: [Proc {}; 32], files: [File {}; 128], services: [0; 4], rx: [0; 256] }
+        let k = Kernel { procs: [Proc {}; 32], files: [File {}; 128], services: [0; 4], ttys: [Tty {}; 8], rx: [0; 256] }
         k.boot_memory()
         k.boot_timer()
         k.boot_modules()
@@ -169,6 +169,7 @@ priv fn Kernel.boot_devices(mut k: Kernel) needs { Hal, std.Unsafe } {
     k.disk_init()
     k.fs_attach()
     k.nic_init()
+    k.screen_init()
     if k.nic.ok {
         puts("[net] VirtIO card, IRQ ")
         put_u64(k.nic.irq)
@@ -209,6 +210,7 @@ priv fn Kernel.irqs(mut k: Kernel, mask: u64) needs { Hal } {
             n += 1
         }
     }
+    if mask & 0x1002 != 0 && k.screen.ps2 { k.ps2_irq() }
     // The card holds its line until its status is read, so do that before acknowledging.
     if k.nic.ok && k.nic.irq < 16 && (mask >> k.nic.irq) & 1 == 1 { let _ = Hal.inb((k.nic.port + V_ISR).to_u16()) }
     // One acknowledgement per line that was in service. Line 7 is only ever a spurious one.
@@ -226,11 +228,12 @@ priv fn Kernel.can_wake(k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
     if st == READY || st == FREE || st == ZOMBIE { return false }
     if k.procs[i].deadline != 0 && k.ticks >= k.procs[i].deadline { return true }
     match k.procs[i].state {
-        2 => k.rx_head != k.rx_tail
+        2 => if k.procs[i].tty != 0 { k.tty_ready(i, true) } else { k.rx_head != k.rx_tail }
+        8 => k.tty_ready(i, false)
         4 => k.ticks >= k.procs[i].wake
         // Only the sender it waits for may wake it, or it would spin on other mail.
         5 => k.mail_find(i, load64(k.procs[i].frame + F_RDX * 8)) < MAIL_SLOTS || k.sender_gone(i)
-        7 => k.mail_find(i, 0) < MAIL_SLOTS || (k.procs[i].caps & CAP_NET_RAW != 0 && k.nic.rx.done())
+        7 => k.screen_events(i) != 0 || k.mail_find(i, 0) < MAIL_SLOTS || (k.procs[i].caps & CAP_NET_RAW != 0 && k.nic.rx.done())
         3 => {
             for j in 0..MAX_PROCS {
                 if k.procs[j].state == ZOMBIE && k.procs[j].parent == k.procs[i].pid { return true }

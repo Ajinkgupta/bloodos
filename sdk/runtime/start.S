@@ -52,6 +52,19 @@ sys sys_sync, 30
 sys sys_service_set, 31
 sys sys_service_get, 32
 sys sys_policy, 33
+sys sys_screen, 34
+sys sys_input, 35
+sys sys_tty_open, 36
+sys sys_tty_read, 37
+sys sys_tty_write, 38
+sys sys_tty_close, 39
+
+# blit(to, pixels, count): the screen is device memory, which Blood's safe code cannot write
+.global sys_blit
+sys_blit:
+    mov %rdx, %rcx
+    rep movsl
+    ret
 .section .text.sys_rdtsc, "ax"
 .global sys_rdtsc
 sys_rdtsc: rdtsc; shl $32, %rdx; or %rdx, %rax; ret

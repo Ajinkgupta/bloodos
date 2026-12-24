@@ -3,6 +3,7 @@ serial: yes
 
 /BloodOS
     protocol: limine
+    resolution: 1280x800x32
     path: boot():/boot/bloodos.elf
     cmdline: @CMDLINE@
 @MODULES@

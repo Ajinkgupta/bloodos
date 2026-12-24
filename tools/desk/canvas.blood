@@ -1,0 +1,81 @@
+namespace desk
+
+@derive(Copy, Eq)
+pub struct Rect { pub x: i64 = 0, pub y: i64 = 0, pub w: i64 = 0, pub h: i64 = 0 }
+
+pub fn Rect.has(r: Rect, x: i64, y: i64) -> bool { x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h }
+
+pub fn Rect.cut(a: Rect, b: Rect) -> Rect {
+    let x = std.num.max(a.x, b.x)
+    let y = std.num.max(a.y, b.y)
+    let r = std.num.min(a.x + a.w, b.x + b.w)
+    let d = std.num.min(a.y + a.h, b.y + b.h)
+    if r <= x || d <= y { Rect {} } else { Rect { x, y, w: r - x, h: d - y } }
+}
+
+pub fn Rect.join(a: Rect, b: Rect) -> Rect {
+    if a.w == 0 { return b }
+    if b.w == 0 { return a }
+    let x = std.num.min(a.x, b.x)
+    let y = std.num.min(a.y, b.y)
+    Rect { x, y, w: std.num.max(a.x + a.w, b.x + b.w) - x, h: std.num.max(a.y + a.h, b.y + b.h) - y }
+}
+
+/// Picture in memory. Everything is drawn here, inside `clip`, and then copied to the screen.
+pub struct Canvas { pub w: i64, pub h: i64, pub px: Vec<u32>, pub clip: Rect }
+
+pub fn Canvas.new(w: i64, h: i64) -> Canvas {
+    Canvas { w, h, px: Vec.filled<u32>((w * h).to_u64(), 0), clip: Rect { w, h } }
+}
+
+pub fn Canvas.limit(mut c: Canvas, r: Rect) { c.clip = r.cut(Rect { w: c.w, h: c.h }) }
+
+pub fn Canvas.fill(mut c: Canvas, r: Rect, color: u32) {
+    let a = r.cut(c.clip)
+    for y in a.y..a.y + a.h {
+        let at = (y * c.w + a.x).to_u64()
+        for i in at..at + a.w.to_u64() { c.px[i] = color }
+    }
+}
+
+pub fn Canvas.frame(mut c: Canvas, r: Rect, color: u32) {
+    c.fill(Rect { x: r.x, y: r.y, w: r.w, h: 1 }, color)
+    c.fill(Rect { x: r.x, y: r.y + r.h - 1, w: r.w, h: 1 }, color)
+    c.fill(Rect { x: r.x, y: r.y, w: 1, h: r.h }, color)
+    c.fill(Rect { x: r.x + r.w - 1, y: r.y, w: 1, h: r.h }, color)
+}
+
+/// One 8x16 character. Codes without a picture show as "?".
+pub fn Canvas.glyph(mut c: Canvas, x: i64, y: i64, code: u64, color: u32) {
+    let box = Rect { x, y, w: 8, h: 16 }
+    let a = box.cut(c.clip)
+    if a.w == 0 { return }
+    let n: u64 = if code >= 32 && code < 127 { code - 32 } else if code >= 160 && code < 256 { code - 65 } else { 31 }
+    for row in a.y..a.y + a.h {
+        let line = (row - y).to_u64()
+        let bits = (FONT[n * 2 + line / 8] >> (line % 8 * 8)) & 255
+        if bits != 0 {
+            let at = (row * c.w).to_u64()
+            for col in a.x..a.x + a.w {
+                if (bits >> (7 - (col - x)).to_u64()) & 1 == 1 { c.px[at + col.to_u64()] = color }
+            }
+        }
+    }
+}
+
+/// Text on one line, at most `max` characters.
+pub fn Canvas.text(mut c: Canvas, x: i64, y: i64, s: str, color: u32, max: i64) {
+    let at = x
+    let i: u64 = 0
+    while i < s.len() && at < x + max * 8 {
+        let b = s.byte(i).to_u64()
+        let code = b
+        if b >= 0xc0 {
+            code = if (b == 0xc2 || b == 0xc3) && i + 1 < s.len() { (b & 3) << 6 | s.byte(i + 1).to_u64() & 63 } else { 0 }
+            i += 1
+            while i < s.len() && s.byte(i) & 0xc0 == 0x80 { i += 1 }
+        } else { i += 1 }
+        c.glyph(at, y, code, color)
+        at += 8
+    }
+}

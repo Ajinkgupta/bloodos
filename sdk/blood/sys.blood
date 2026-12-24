@@ -1,6 +1,6 @@
 namespace bloodos
 
-/// The BloodOS system call ABI, version 2 (docs/syscalls.md). Negative results are errors.
+/// The BloodOS system call ABI, version 3 (docs/syscalls.md). Negative results are errors.
 pub extern service Sys {
     fn exit(code: u64) = "sys_exit";
     fn write(data: [u8]) -> i64 = "sys_write";
@@ -29,6 +29,14 @@ pub extern service Sys {
     fn service_set(number: u64, pid: u64) -> i64 = "sys_service_set";
     fn service_get(number: u64) -> i64 = "sys_service_get";
     fn policy(pid: u64, @ptr mut buf: [u8]) -> i64 = "sys_policy";
+    fn screen(mut buf: [u8]) -> i64 = "sys_screen";
+    /// Copy pixels to an address on the mapped screen.
+    fn blit(to: u64, pixels: [u32]) = "sys_blit";
+    fn input(mut buf: [u8]) -> i64 = "sys_input";
+    fn tty_open() -> i64 = "sys_tty_open";
+    fn tty_read(id: u64, mut buf: [u8]) -> i64 = "sys_tty_read";
+    fn tty_write(id: u64, data: [u8]) -> i64 = "sys_tty_write";
+    fn tty_close(id: u64) -> i64 = "sys_tty_close";
     fn revoke(pid: u64, caps: u64) -> i64 = "sys_revoke";
     fn proc_info(index: u64, @ptr mut buf: [u8]) -> i64 = "sys_proc_info";
     fn info(@ptr mut buf: [u8]) -> i64 = "sys_info";
@@ -48,15 +56,16 @@ pub const ADMIN: u64 = 64
 pub const POWER: u64 = 128
 pub const NET: u64 = 256
 pub const NET_RAW: u64 = 512
-pub const ALL: u64 = 1023
+pub const SCREEN: u64 = 1024
+pub const ALL: u64 = 2047
 /// "No time limit" for recv and event.
 pub const FOREVER: u64 = 0xffff_ffff_ffff_ffff
 pub const SERVICE_NET: u64 = 1
 
 pub fn cap_names(caps: u64) -> str {
-    let names: [str; 10] = ["console", "spawn", "fs.read", "fs.write", "fs.host", "ipc", "admin", "power", "net", "net.raw"]
+    let names: [str; 11] = ["console", "spawn", "fs.read", "fs.write", "fs.host", "ipc", "admin", "power", "net", "net.raw", "screen"]
     let out = ""
-    for i in 0..10u64 {
+    for i in 0..11u64 {
         if (caps >> i) & 1 == 1 {
             if out.len() > 0 { out.push(",") }
             out.push(names[i])
@@ -101,7 +110,7 @@ pub fn println(s: str) needs { Sys } {
 }
 
 pub fn args() -> Vec<str> needs { Sys } {
-    let buf: [u8; 96] = [0; 96]
+    let buf: [u8; 1024] = [0; 1024]
     let n = Sys.args(mut buf)
     if n <= 0 { return [] }
     words(std.text.from_utf8_lossy(buf[0..n.to_u64()]))
@@ -130,6 +139,8 @@ pub struct Spec {
     pub storage_pages: u64 = 0
     /// Allowed destinations, "host:port,host:port", or "*". Also needs the NET capability.
     pub net: str = ""
+    /// Terminal of this process to run in; 0 keeps the current one.
+    pub tty: u64 = 0
 }
 
 /// Start a process; returns its pid, or a negative error.
@@ -146,6 +157,7 @@ pub fn spawn(s: Spec) -> i64 needs { Sys } {
     m.push_u64_le(s.args.len())
     m.push_u64_le(s.name.len())
     m.push_u64_le(s.net.len())
+    m.push_u64_le(s.tty)
     m.push_str(s.path)
     m.push_str(s.workspace)
     m.push_str(s.args)
@@ -254,6 +266,7 @@ pub fn state_name(s: u64) -> str {
         5 => "receiving"
         6 => "exited"
         7 => "waiting"
+        8 => "printing"
         _ => "unknown"
     }
 }

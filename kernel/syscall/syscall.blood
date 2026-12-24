@@ -77,6 +77,12 @@ pub fn Kernel.syscall(mut k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
         31 => k.sys_service_set(i, a, b)
         32 => k.sys_service_get(a)
         33 => k.sys_policy(i, a, b)
+        34 => k.sys_screen(i, a, b)
+        35 => k.sys_input(i, a, b)
+        36 => k.tty_open(i)
+        37 => k.tty_read(i, a, b, c)
+        38 => k.tty_write(i, a, b, c)
+        39 => k.tty_close(i, a)
         _ => E_NOSYS
     }
     if k.procs[i].state == READY {
@@ -87,8 +93,9 @@ pub fn Kernel.syscall(mut k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
     false
 }
 
-priv fn Kernel.sys_write(k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+priv fn Kernel.sys_write(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
     if k.procs[i].caps & CAP_CONSOLE == 0 { return E_PERM }
+    if k.procs[i].tty != 0 { return k.tty_print(i, ptr, n) }
     let len = std.num.min(n, PAGE)
     if !k.copy_in(i, ptr, len, k.scratch) { return E_FAULT }
     for j in 0..len {
@@ -101,6 +108,7 @@ priv fn Kernel.sys_write(k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal
 
 priv fn Kernel.sys_read(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
     if k.procs[i].caps & CAP_CONSOLE == 0 { return E_PERM }
+    if k.procs[i].tty != 0 { return k.tty_keys(i, ptr, n) }
     if n == 0 { return 0 }
     if k.rx_head == k.rx_tail {
         k.procs[i].state = BLOCK_READ
@@ -116,7 +124,7 @@ priv fn Kernel.sys_read(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { 
 }
 
 priv fn Kernel.sys_spawn(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
-    if n < 88 || n > 88 + 5 * TEXT_MAX { return E_INVAL }
+    if n < 96 || n > 96 + 4 * TEXT_MAX + ARGS_MAX { return E_INVAL }
     let m = k.scratch
     if !k.copy_in(i, ptr, n, m) { return E_FAULT }
     let pl = load64(m + 48)
@@ -124,13 +132,15 @@ priv fn Kernel.sys_spawn(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs {
     let al = load64(m + 64)
     let nl = load64(m + 72)
     let tl = load64(m + 80)
-    if tl > TEXT_MAX || pl > TEXT_MAX || wl > TEXT_MAX || al > TEXT_MAX || nl > TEXT_MAX || 88 + pl + wl + al + nl + tl != n { return E_INVAL }
+    if tl > TEXT_MAX || pl > TEXT_MAX || wl > TEXT_MAX || al > ARGS_MAX || nl > TEXT_MAX || 96 + pl + wl + al + nl + tl != n { return E_INVAL }
+    let tty = load64(m + 88)
+    if tty != 0 && k.tty_mine(i, tty) == MAX_TTYS { return E_PERM }
     let s = Spec {
-        caps: load64(m), pages: load64(m + 8), procs: load64(m + 16),
+        tty, caps: load64(m), pages: load64(m + 8), procs: load64(m + 16),
         share: load64(m + 24), budget_ms: load64(m + 32), storage: load64(m + 40),
-        path: text_at(m + 88, pl), ws: text_at(m + 88 + pl, wl),
-        args: text_at(m + 88 + pl + wl, al), name: text_at(m + 88 + pl + wl + al, nl),
-        net: text_at(m + 88 + pl + wl + al + nl, tl)
+        path: text_at(m + 96, pl), ws: text_at(m + 96 + pl, wl),
+        args_at: m + 96 + pl + wl, args_len: al, name: text_at(m + 96 + pl + wl + al, nl),
+        net: text_at(m + 96 + pl + wl + al + nl, tl)
     }
     k.spawn(i, s)
 }
@@ -286,6 +296,7 @@ priv fn Kernel.sys_event(mut k: Kernel, i: u64, ms: u64) -> u64 needs { Hal, std
     let r: u64 = 0
     if k.mail_find(i, 0) < MAIL_SLOTS { r |= 1 }
     if k.procs[i].caps & CAP_NET_RAW != 0 && k.nic.rx.done() { r |= 2 }
+    r |= k.screen_events(i)
     if r != 0 || k.timed_out(i, ms) { return r }
     k.procs[i].state = BLOCK_EVENT
     0
@@ -407,8 +418,35 @@ priv fn Kernel.sys_power(mut k: Kernel, i: u64, op: u64) -> u64 needs { Hal, std
 }
 
 priv fn Kernel.sys_args(k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
-    let t = k.procs[i].args
-    if len < t.len { return E_INVAL }
-    for j in 0..t.len { store8(k.scratch + j, t.bytes[j]) }
-    if k.copy_out(i, buf, t.len, k.scratch) { t.len } else { E_FAULT }
+    let n = k.procs[i].args_len
+    if len < n { return E_INVAL }
+    if k.copy_out(i, buf, n, k.procs[i].args) { n } else { E_FAULT }
+}
+
+/// screen(buf, len) maps the screen: address, width, height, pitch. One process at a time.
+/// With len below 32 it only tells whether there is a screen.
+priv fn Kernel.sys_screen(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_SCREEN == 0 { return E_PERM }
+    if !k.screen.ok { return E_NOENT }
+    if len < 32 { return 0 }
+    if k.screen.owner != 0 { return E_AGAIN }
+    let words: [u64; 4] = [SCREEN_BASE, k.screen.width, k.screen.height, k.screen.pitch]
+    for w in 0..4u64 { store64(k.scratch + w * 8, words[w]) }
+    if !k.copy_out(i, buf, 32, k.scratch) { return E_FAULT }
+    if !k.screen_map(i) { return E_QUOTA }
+    k.screen.owner = k.procs[i].pid
+    k.screen.tail = k.screen.head
+    0
+}
+
+/// input(buf, len) -> bytes: two per event, a raw PS/2 byte and 1 when it came from the mouse
+priv fn Kernel.sys_input(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.screen.owner != k.procs[i].pid { return E_PERM }
+    let n: u64 = 0
+    while n + 2 <= len && n < 512 && k.screen.tail != k.screen.head {
+        store16(k.scratch + n, k.screen.keys[k.screen.tail].to_u64())
+        k.screen.tail = (k.screen.tail + 1) % 256
+        n += 2
+    }
+    if k.copy_out(i, buf, n, k.scratch) { n } else { E_FAULT }
 }

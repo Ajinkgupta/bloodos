@@ -1,4 +1,4 @@
-# System call ABI, version 2
+# System call ABI, version 3
 
 `rax` = number, arguments in `rdi rsi rdx r10 r8`, result in `rax`. `rcx` and `r11` are overwritten.
 Strings and buffers are a pointer and a length. Negative results are errors:
@@ -41,6 +41,14 @@ Strings and buffers are a pointer and a length. Negative results are errors:
 | 31 | service_set(number, pid) | admin |
 | 32 | service_get(number) -> pid | |
 | 33 | policy(pid, buf[112]): capabilities and network list | services |
+| 34 | screen(buf, len): maps the screen; address, width, height, pitch. Below 32 bytes it only asks | screen |
+| 35 | input(buf, len): pairs of a raw PS/2 byte and 1 for the mouse | holder of the screen |
+| 36 | tty_open() -> number | screen |
+| 37 | tty_read(number, buf, len): what programs printed | its owner |
+| 38 | tty_write(number, buf, len): keys for them | its owner |
+| 39 | tty_close(number) | its owner |
+
+event also reports 4 for input and 8 for terminal output. Arguments of a program are at most 1024 bytes.
 
 A time limit of all ones means none.
 
