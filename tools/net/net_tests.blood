@@ -1,0 +1,16 @@
+namespace net
+
+test "addresses" {
+    let .Some(u) = parse_url("http://example.com") else { assert false; return }
+    assert u.target == "example.com:80" && u.path == "/"
+    let .Some(v) = parse_url("http://10.0.2.2:8000/a/b?c=1") else { assert false; return }
+    assert v.target == "10.0.2.2:8000" && v.host == "10.0.2.2:8000" && v.path == "/a/b?c=1"
+    for bad in ["https://a", "http://", "ftp://a/", "http://a/b c", "http://a/\r\nX: 1"] { assert parse_url(bad).is_none() }
+}
+
+test "HTTP headers" {
+    assert body_start(std.bytes.of_str("HTTP/1.0 200 OK\r\nA: b\r\n\r\nxyz")) == .Some(25)
+    assert body_start(std.bytes.of_str("HTTP/1.0 200 OK\r\n")).is_none()
+    assert content_length("HTTP/1.0 200 OK\r\nContent-length: 42\r\n") == .Some(42)
+    assert content_length("HTTP/1.0 200 OK\r\n").is_none()
+}

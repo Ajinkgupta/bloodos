@@ -12,6 +12,8 @@ pub struct Config {
     pub cpu_percent: u64 = 25
     pub cpu_budget_ms: u64 = 0
     pub caps: u64 = 12
+    /// Destinations the agent may reach, comma separated; "" for none.
+    pub net: str = ""
 }
 
 @derive(Show)
@@ -45,6 +47,19 @@ priv fn flag(v: str, line: u64) -> bool fails { BadConfig } {
     if v == "true" { return true }
     if v == "false" { return false }
     fail BadConfig { line, why: "expected true or false" }
+}
+
+/// "host:port", "listen:port" or "ping:host", without spaces.
+pub fn destination_ok(e: str) -> bool {
+    let at = e.find(":") ?? 0
+    if at == 0 { return false }
+    for i in 0..at {
+        let c = e.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '.') { return false }
+    }
+    if e[0..at] == "ping" { return e.len() > at + 1 && !e[at + 1..e.len()].contains(":") }
+    let port = std.num.parse_u64(e[at + 1..e.len()]) ?? 0
+    port > 0 && port < 65536 && e == "${e[0..at]}:$port"
 }
 
 priv fn with_cap(caps: u64, cap: u64, on: bool) -> u64 { if on { caps | cap } else { caps & ~cap } }
@@ -86,6 +101,18 @@ pub fn parse(src: str) -> Config fails { BadConfig } {
                     fail BadConfig { line, why: "filesystem must be \"workspace-only\" or \"none\"" }
                 }
             }
+            "permissions.network" => {
+                let list = text(v, line)?
+                if list == "none" { list = "" } else if list == "all" { list = "*" } else {
+                    for e in list.split(",") {
+                        if !destination_ok(e) {
+                            fail BadConfig { line, why: "network must be \"none\", \"all\" or a list like \"example.com:80,listen:8080\"" }
+                        }
+                    }
+                }
+                c.caps = with_cap(c.caps, bloodos.NET, list.len() > 0)
+                c.net = move list
+            }
             "permissions.console" => c.caps = with_cap(c.caps, bloodos.CONSOLE, flag(v, line)?)
             "permissions.ipc" => c.caps = with_cap(c.caps, bloodos.IPC, flag(v, line)?)
             "permissions.spawn" => c.caps = with_cap(c.caps, bloodos.SPAWN, flag(v, line)?)
@@ -102,6 +129,6 @@ pub fn parse(src: str) -> Config fails { BadConfig } {
 pub fn template(name: str, program: str) -> str {
     let s = "[agent]\nname = \"$name\"\nrole = \"worker\"\nprogram = \"$program\"\n"
     s.push("\n[resources]\nmemory_mb = 4\nstorage_kb = 64\nmax_processes = 0\ncpu_percent = 25\ncpu_budget_ms = 0\n")
-    s.push("\n[permissions]\nfilesystem = \"workspace-only\"\nconsole = false\nipc = false\nspawn = false\n")
+    s.push("\n[permissions]\nfilesystem = \"workspace-only\"\nnetwork = \"none\"\nconsole = false\nipc = false\nspawn = false\n")
     s
 }

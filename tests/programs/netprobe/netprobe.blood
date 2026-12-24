@@ -1,0 +1,24 @@
+namespace netprobe
+
+/// Runs as an agent allowed to reach one address; its arguments are that address, then others it
+/// must not reach. Writes a verdict to its log.
+pub fn main() {
+    provide { bloodos.Sys } {
+        let a = bloodos.args()
+        let out = ""
+        for i in 0..a.len() {
+            let c = bloodos.net_connect(a[i], 5000)
+            out.push("${a[i]} ${if c > 0 { "connected" } else { bloodos.error_text(c) }}\n")
+            if c > 0 { let _ = bloodos.net_close(c) }
+        }
+        out.push("ping ${bloodos.net_ping("10.0.2.2", 1000).status}\n")
+        out.push("listen ${bloodos.net_listen(8080)}\n")
+        // Somebody else's connection numbers are small; none of them may answer.
+        let foreign = false
+        for id in 1..40i64 { if bloodos.net_recv(id, 0).status != -2 { foreign = true } }
+        out.push("foreign ${if foreign { "reachable" } else { "hidden" }}\n")
+        let f: [u8; 64] = [0; 64]
+        out.push("raw ${bloodos.Sys.frame_send(f)}\n")
+        let _ = bloodos.write_file("/agents/probe/log", std.bytes.of_str(out))
+    }
+}

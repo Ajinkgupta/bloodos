@@ -1,6 +1,6 @@
 namespace bloodos
 
-/// The BloodOS system call ABI, version 1 (docs/syscalls.md). Negative results are errors.
+/// The BloodOS system call ABI, version 2 (docs/syscalls.md). Negative results are errors.
 pub extern service Sys {
     fn exit(code: u64) = "sys_exit";
     fn write(data: [u8]) -> i64 = "sys_write";
@@ -17,7 +17,18 @@ pub extern service Sys {
     fn file_remove(path: [u8]) -> i64 = "sys_file_remove";
     fn file_list(index: u64, @ptr mut buf: [u8]) -> i64 = "sys_file_list";
     fn send(pid: u64, data: [u8]) -> i64 = "sys_send";
-    fn recv(mut buf: [u8]) -> i64 = "sys_recv";
+    fn recv(mut buf: [u8], from: u64, ms: u64) -> i64 = "sys_recv";
+    fn event(ms: u64) -> i64 = "sys_event";
+    fn frame_send(frame: [u8]) -> i64 = "sys_frame_send";
+    fn frame_recv(mut buf: [u8]) -> i64 = "sys_frame_recv";
+    fn mac() -> i64 = "sys_mac";
+    fn random(mut buf: [u8]) -> i64 = "sys_random";
+    fn time() -> u64 = "sys_time";
+    fn rename(from: [u8], to: [u8]) -> i64 = "sys_rename";
+    fn sync() -> i64 = "sys_sync";
+    fn service_set(number: u64, pid: u64) -> i64 = "sys_service_set";
+    fn service_get(number: u64) -> i64 = "sys_service_get";
+    fn policy(pid: u64, @ptr mut buf: [u8]) -> i64 = "sys_policy";
     fn revoke(pid: u64, caps: u64) -> i64 = "sys_revoke";
     fn proc_info(index: u64, @ptr mut buf: [u8]) -> i64 = "sys_proc_info";
     fn info(@ptr mut buf: [u8]) -> i64 = "sys_info";
@@ -35,12 +46,17 @@ pub const FS_HOST: u64 = 16
 pub const IPC: u64 = 32
 pub const ADMIN: u64 = 64
 pub const POWER: u64 = 128
-pub const ALL: u64 = 255
+pub const NET: u64 = 256
+pub const NET_RAW: u64 = 512
+pub const ALL: u64 = 1023
+/// "No time limit" for recv and event.
+pub const FOREVER: u64 = 0xffff_ffff_ffff_ffff
+pub const SERVICE_NET: u64 = 1
 
 pub fn cap_names(caps: u64) -> str {
-    let names: [str; 8] = ["console", "spawn", "fs.read", "fs.write", "fs.host", "ipc", "admin", "power"]
+    let names: [str; 10] = ["console", "spawn", "fs.read", "fs.write", "fs.host", "ipc", "admin", "power", "net", "net.raw"]
     let out = ""
-    for i in 0..8u64 {
+    for i in 0..10u64 {
         if (caps >> i) & 1 == 1 {
             if out.len() > 0 { out.push(",") }
             out.push(names[i])
@@ -61,6 +77,10 @@ pub fn error_text(code: i64) -> str {
         -7 => "no such process"
         -8 => "no such system call"
         -9 => "not an executable"
+        -10 => "connection reset"
+        -11 => "no answer or refused"
+        -12 => "host name not found"
+        -13 => "network is down"
         _ => "error"
     }
 }
@@ -108,6 +128,8 @@ pub struct Spec {
     pub share: u64 = 100
     pub budget_ms: u64 = 0
     pub storage_pages: u64 = 0
+    /// Allowed destinations, "host:port,host:port", or "*". Also needs the NET capability.
+    pub net: str = ""
 }
 
 /// Start a process; returns its pid, or a negative error.
@@ -123,10 +145,12 @@ pub fn spawn(s: Spec) -> i64 needs { Sys } {
     m.push_u64_le(s.workspace.len())
     m.push_u64_le(s.args.len())
     m.push_u64_le(s.name.len())
+    m.push_u64_le(s.net.len())
     m.push_str(s.path)
     m.push_str(s.workspace)
     m.push_str(s.args)
     m.push_str(s.name)
+    m.push_str(s.net)
     Sys.spawn(m)
 }
 
@@ -152,8 +176,20 @@ pub fn read_file(path: str) -> Result<Vec<u8>, i64> needs { Sys } {
     .Ok(move out)
 }
 
-/// Replace a file. Returns 0 or an error.
+/// Replace a file in one step: after a crash it is either the old one or the new one.
+/// Returns 0 or an error. Needs room for both during the change.
 pub fn write_file(path: str, data: [u8]) -> i64 needs { Sys } {
+    let part = "$path.part"
+    let r = write_direct(part, data)
+    if r < 0 {
+        let _ = Sys.file_remove(part)
+        return r
+    }
+    Sys.rename(part, path)
+}
+
+/// Overwrite a file in place, without the crash guarantee.
+pub fn write_direct(path: str, data: [u8]) -> i64 needs { Sys } {
     let first = Sys.file_write(path, std.u64.MAX, data)
     if first < 0 { return first }
     let at = first.to_u64()
@@ -217,6 +253,7 @@ pub fn state_name(s: u64) -> str {
         4 => "sleeping"
         5 => "receiving"
         6 => "exited"
+        7 => "waiting"
         _ => "unknown"
     }
 }

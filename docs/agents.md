@@ -1,7 +1,7 @@
 # Agents
 
-In 0.0.2 an agent is a program started by `bloodctl` from a configuration file, confined to its own
-workspace by the kernel. There is no model access, network or task queue yet.
+An agent is a program started by `bloodctl` from a configuration file, confined to its own
+workspace by the kernel. There is no model access or task queue yet.
 
 ```
 bloodctl agent create dev          # writes /config/agents/dev.toml
@@ -23,8 +23,9 @@ enforced is never silently ignored. The file is outside the workspace, so an age
 | `resources.cpu_percent` | 25 | the process waits for the next 100 ms window |
 | `resources.cpu_budget_ms` | 0 (unlimited) | the process is killed |
 | `permissions.filesystem` | `"workspace-only"` | or `"none"` |
+| `permissions.network` | `"none"` | `"all"` or a list like `"example.com:80"`, see [networking](network.md) |
 | `permissions.console`, `ipc`, `spawn` | false | system call refused |
 
 `examples/worker` shows checkpointing: it saves its progress after each step and continues from there
-when started again. The kernel does not checkpoint for an agent, and files live in RAM, so state
-survives stopping the agent but not a reboot.
+when started again. The kernel does not checkpoint for an agent.
+With a disk attached, its workspace survives a reboot; the agent has to be started again.

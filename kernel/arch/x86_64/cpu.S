@@ -312,9 +312,30 @@ __blood_blame: ret
 # Small primitives -----------------------------------------------------------
 .global hal_outb, hal_outw, hal_inb, hal_rdtsc, hal_read_cr2, hal_read_cr3
 .global hal_write_cr3, hal_invlpg, hal_copy, hal_zero, hal_halt, hal_frame_init
-.global hal_reset, hal_features, hal_break_test
+.global hal_reset, hal_features, hal_break_test, hal_inw, hal_inl, hal_outl, hal_pause, hal_random
 hal_outb: mov %edi, %edx; mov %esi, %eax; out %al, %dx; ret
 hal_outw: mov %edi, %edx; mov %esi, %eax; out %ax, %dx; ret
+hal_outl: mov %edi, %edx; mov %esi, %eax; out %eax, %dx; ret
+hal_inw:  mov %edi, %edx; xor %eax, %eax; in %dx, %ax; ret
+hal_inl:  mov %edi, %edx; in %dx, %eax; ret
+hal_pause: pause; ret           # an opaque call, so the compiler re-reads device memory
+# u64 hal_random(): RDRAND, or 0 when the CPU has none or it keeps failing
+hal_random:
+    push %rbx
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    xor %eax, %eax
+    bt $30, %ecx
+    jnc 2f
+    mov $16, %edx
+1:  rdrand %rax
+    jc 2f
+    dec %edx
+    jnz 1b
+    xor %eax, %eax
+2:  pop %rbx
+    ret
 hal_inb:  mov %edi, %edx; xor %eax, %eax; in %dx, %al; ret
 hal_rdtsc: rdtsc; shl $32, %rdx; or %rdx, %rax; ret
 hal_read_cr2: mov %cr2, %rax; ret

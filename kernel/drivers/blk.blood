@@ -1,0 +1,66 @@
+namespace kernel
+
+/// VirtIO disk. Requests are synchronous: the kernel waits for each one.
+@derive(Copy)
+pub struct Disk {
+    pub ok: bool = false
+    pub q: Queue = Queue {}
+    /// Page holding the request header and the status byte.
+    pub req: u64 = 0
+    pub blocks: u64 = 0
+    pub flush: bool = false
+}
+
+pub fn Kernel.disk_init(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let dev = pci_find(0x1af4, 0x1001)
+    if dev.port == 0 { return }
+    // Read-only disks (feature 5) are left alone. Feature 9 is the flush command.
+    let f = virtio_start(dev.port, 0x220)
+    let q = k.virtio_queue(dev.port, 0)
+    let req = k.page()
+    if f & 0x20 != 0 || q.size < 3 || req == 0 {
+        virtio_fail(dev.port)
+        return
+    }
+    store16(q.avail, 1)
+    virtio_ready(dev.port)
+    let lo = Hal.inl((dev.port + V_CONFIG).to_u16()).to_u64()
+    let hi = Hal.inl((dev.port + V_CONFIG + 4).to_u16()).to_u64()
+    k.disk = Disk { ok: true, q, req, blocks: (hi << 32 | lo) / 8, flush: f & 0x200 != 0 }
+}
+
+/// One request: kind 0 read, 1 write, 4 flush. `pa` is a whole page; `block` counts 4 KiB blocks.
+/// An error or a five second silence marks the disk as failed, and nothing is written after that.
+priv fn Kernel.disk_request(mut k: Kernel, kind: u64, block: u64, pa: u64) -> bool needs { Hal, std.Unsafe } {
+    if !k.disk.ok || block >= k.disk.blocks { return false }
+    let va = k.hhdm + k.disk.req
+    store32(va, kind)
+    store32(va + 4, 0)
+    store64(va + 8, if kind == 4 { 0 } else { block * 8 })
+    store8(va + 16, 255)
+    k.disk.q.describe(0, k.disk.req, 16, 1, if kind == 4 { 2 } else { 1 })
+    k.disk.q.describe(1, pa, PAGE, if kind == 0 { 3 } else { 1 }, 2)
+    k.disk.q.describe(2, k.disk.req + 16, 1, 2, 0)
+    k.disk.q.submit(0)
+    let start = Hal.rdtsc()
+    while !k.disk.q.done() {
+        if Hal.rdtsc() - start > k.tsc_khz * 5000 {
+            k.disk.ok = false
+            puts("[disk] no answer, storage is off\n")
+            return false
+        }
+    }
+    let _ = k.disk.q.take()
+    if load8(va + 16) != 0 {
+        k.disk.ok = false
+        puts("[disk] I/O error, storage is off\n")
+        return false
+    }
+    true
+}
+
+pub fn Kernel.disk_read(mut k: Kernel, block: u64, pa: u64) -> bool needs { Hal, std.Unsafe } { k.disk_request(0, block, pa) }
+pub fn Kernel.disk_write(mut k: Kernel, block: u64, pa: u64) -> bool needs { Hal, std.Unsafe } { k.disk_request(1, block, pa) }
+pub fn Kernel.disk_flush(mut k: Kernel) -> bool needs { Hal, std.Unsafe } {
+    if k.disk.flush { k.disk_request(4, 0, 0) } else { k.disk.ok }
+}

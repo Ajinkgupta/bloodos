@@ -1,0 +1,62 @@
+namespace bloodos
+
+// Network calls: messages to the network service (docs/network.md). A process needs the NET
+// capability and an allowlist entry: "host:port" to connect, "listen:port", "ping:host".
+
+pub struct Reply { pub status: i64, pub data: Vec<u8> }
+
+priv fn net_call(op: u64, conn: u64, arg: u64, data: [u8]) -> Reply needs { Sys } {
+    let pid = Sys.service_get(SERVICE_NET)
+    if pid < 0 { return Reply { status: -13, data: [] } }
+    let r: [u8; 8] = [0; 8]
+    let _ = Sys.random(mut r)
+    let tag = word(r, 0)
+    let m = std.bytes.Bytes.new()
+    m.push_u64_le(op)
+    m.push_u64_le(conn)
+    m.push_u64_le(arg)
+    m.push_u64_le(tag)
+    let v: Vec<u8> = m.view_of().to_vec()
+    for i in 0..data.len() { v.push(data[i]) }
+    let sent = Sys.send(pid.to_u64(), v)
+    while sent == -5 {
+        let _ = Sys.sleep(10)
+        sent = Sys.send(pid.to_u64(), v)
+    }
+    if sent < 0 { return Reply { status: if sent == -7 { -13 } else { sent }, data: [] } }
+    let b: Vec<u8> = Vec.filled<u8>(4096, 0)
+    while true {
+        let n = Sys.recv(mut b, pid.to_u64(), FOREVER)
+        if n < 0 { return Reply { status: if n == -7 { -13 } else { n }, data: [] } }
+        // An answer to an older request has another tag.
+        if n >= 24 && word(b, 1) == tag {
+            return Reply { status: word(b, 2).to_i64(), data: b.view_of()[24..n.to_u64()].to_vec() }
+        }
+    }
+    Reply { status: -13, data: [] }
+}
+
+/// Open a TCP connection to "host:port". Returns its number or an error.
+pub fn net_connect(target: str, ms: u64) -> i64 needs { Sys } { net_call(1, 0, ms, std.bytes.of_str(target)).status }
+
+/// Time a round trip to a host.
+pub fn net_ping(host: str, ms: u64) -> Reply needs { Sys } { net_call(1, 0, ms, std.bytes.of_str("ping:$host")) }
+
+/// Send everything. Returns 0 or an error.
+pub fn net_send(conn: i64, data: [u8]) -> i64 needs { Sys } {
+    let at: u64 = 0
+    while at < data.len() {
+        let r = net_call(2, conn.to_u64(), 0, data[at..std.num.min(at + 4000, data.len())]).status
+        if r < 0 { return r }
+        at += r.to_u64()
+    }
+    0
+}
+
+/// Wait up to `ms` for data. status 0: the other side is done.
+pub fn net_recv(conn: i64, ms: u64) -> Reply needs { Sys } { net_call(3, conn.to_u64(), ms, []) }
+pub fn net_close(conn: i64) -> i64 needs { Sys } { net_call(4, conn.to_u64(), 0, []).status }
+pub fn net_status() -> Reply needs { Sys } { net_call(5, 0, 0, []) }
+pub fn net_listen(port: u64) -> i64 needs { Sys } { net_call(6, 0, port, []).status }
+/// Next connection to a listener: status is its number, data the caller's address.
+pub fn net_accept(listener: i64, ms: u64) -> Reply needs { Sys } { net_call(7, listener.to_u64(), ms, []) }

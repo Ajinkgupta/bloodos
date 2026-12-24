@@ -76,7 +76,7 @@ priv fn start(name: str) -> u64 needs { bloodos.Sys } {
     let pid = bloodos.spawn(bloodos.Spec {
         path: c.program.clone(), name: name.clone(), args: c.args.clone(), workspace: "/agents/$name", caps: c.caps,
         pages: c.memory_mb * 256, procs: c.max_processes, share: c.cpu_percent, budget_ms: c.cpu_budget_ms,
-        storage_pages: c.storage_kb / 4
+        storage_pages: c.storage_kb / 4, net: c.net.clone()
     })
     if pid < 0 { return failed("start $name", pid) }
     say("agent $name started, pid $pid")
@@ -101,6 +101,7 @@ priv fn inspect(name: str) -> u64 needs { bloodos.Sys } {
     say("PROGRAM       ${c.program}")
     say("WORKSPACE     /agents/${c.name}")
     say("CONFIGURED    ${bloodos.cap_names(c.caps)}")
+    say("NETWORK       ${if c.net.len() == 0 { "none" } else { c.net.clone() }}")
     match running(name) {
         .None => say("STATE         stopped")
         .Some(p) => {

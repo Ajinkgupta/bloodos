@@ -41,7 +41,7 @@ priv fn run_program(w: Vec<str>, background: bool) needs { bloodos.Sys } {
     let room = bloodos.spare()
     let pid = bloodos.spawn(bloodos.Spec {
         path, name: w[0].clone(), args: std.text.join(rest, " "), caps: bloodos.ALL,
-        pages: room.0 / 2, procs: room.1 / 2, storage_pages: room.0
+        pages: room.0 / 2, procs: room.1 / 2, storage_pages: room.0, net: "*"
     })
     if pid < 0 {
         if pid == -2 { bloodos.println("${w[0]}: unknown command, try help") } else { report(w[0], pid) }
@@ -78,13 +78,38 @@ priv fn status() needs { bloodos.Sys } {
     bloodos.println("SWITCHES  ${s.switches}   SYSCALLS ${s.syscalls}")
 }
 
+priv fn two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
+/// Seconds since 1970 as "2026-01-31 12:00:00 UTC".
+pub fn date(t: u64) -> str {
+    let days = t / 86400
+    let year: u64 = 1970
+    let len: u64 = 365
+    while days >= len {
+        days -= len
+        year += 1
+        len = if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 366 } else { 365 }
+    }
+    let lengths: [u64; 12] = [31, len - 337, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    let month: u64 = 0
+    while days >= lengths[month] {
+        days -= lengths[month]
+        month += 1
+    }
+    "$year-${two(month + 1)}-${two(days + 1)} ${two(t / 3600 % 24)}:${two(t / 60 % 60)}:${two(t % 60)} UTC"
+}
+
 priv fn help() needs { bloodos.Sys } {
     bloodos.println("status            system summary")
     bloodos.println("ps                processes")
     bloodos.println("ls                files")
     bloodos.println("cat FILE          print a file")
     bloodos.println("write FILE TEXT   replace a file")
+    bloodos.println("cp A B, mv A B    copy or move a file")
     bloodos.println("rm FILE           delete a file")
+    bloodos.println("sync              save changed files to disk now")
+    bloodos.println("date              date and time, UTC")
+    bloodos.println("net               network: status, ping, get, serve")
     bloodos.println("kill PID          end a process and its children")
     bloodos.println("reboot, shutdown")
     bloodos.println("bloodctl          manage agents")
@@ -93,6 +118,7 @@ priv fn help() needs { bloodos.Sys } {
 
 priv fn command(w: Vec<str>, line: str) needs { bloodos.Sys } {
     let one = if w.len() > 1 { w[1].clone() } else { "" }
+    let two = if w.len() > 2 { w[2].clone() } else { "" }
     match w[0] {
         "help" => help()
         "status" => status()
@@ -110,6 +136,15 @@ priv fn command(w: Vec<str>, line: str) needs { bloodos.Sys } {
             let at = (line.find(one) ?? 0) + one.len()
             report(one, bloodos.write_file(full(one), "${line[at..line.len()].trim()}\n"))
         }
+        "cp" => {
+            match bloodos.read_file(full(one)) {
+                .Ok(d) => report(two, bloodos.write_file(full(two), d))
+                .Err(e) => report(one, e)
+            }
+        }
+        "mv" => report(one, bloodos.Sys.rename(full(one), full(two)))
+        "sync" => bloodos.println(if bloodos.Sys.sync() == 0 { "saved" } else { "there is no disk, files last until power-off" })
+        "date" => bloodos.println(date(bloodos.Sys.time()))
         "rm" => report(one, bloodos.Sys.file_remove(full(one)))
         "kill" => report(one, bloodos.Sys.kill(std.num.parse_u64(one) ?? 0))
         "reboot" => report("reboot", bloodos.Sys.power(1))

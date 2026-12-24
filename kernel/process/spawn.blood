@@ -12,6 +12,7 @@ pub struct Spec {
     pub ws: Text = Text {}
     pub args: Text = Text {}
     pub name: Text = Text {}
+    pub net: Text = Text {}
 }
 
 /// What a parent may give away. Pure, so the whole policy is unit-tested. Returns 0 or an error.
@@ -20,6 +21,7 @@ pub fn spawn_check(p: Proc, s: Spec) -> u64 {
     if s.ws.len > 0 && !path_ok(s.ws) { return E_INVAL }
     // Only a process with host file access may choose another workspace for its child.
     if p.caps & CAP_FS_HOST == 0 && !s.ws.same(p.ws) { return E_PERM }
+    if !net_subset(s.net, p.net) { return E_PERM }
     if s.share == 0 || s.share > 100 { return E_INVAL }
     let used = p.pages + p.lent_pages
     if used > p.page_quota || s.pages > p.page_quota - used { return E_QUOTA }
@@ -53,7 +55,7 @@ pub fn Kernel.spawn(mut k: Kernel, by: u64, s: Spec) -> u64 needs { Hal, std.Uns
     k.procs[i] = Proc {
         state: ZOMBIE, pid, parent, lender: parent, caps: s.caps, page_quota: s.pages,
         proc_quota: s.procs, share: s.share, budget_ms: s.budget_ms, storage_pages: s.storage,
-        name: s.name, ws: s.ws, args: s.args, heap: HEAP_BASE
+        name: s.name, ws: s.ws, args: s.args, net: s.net, heap: HEAP_BASE
     }
     let entry = k.build(i, f)
     if entry == 0 {
@@ -82,10 +84,12 @@ priv fn Kernel.build(mut k: Kernel, i: u64, f: u64) -> u64 needs { Hal, std.Unsa
     let frame = k.proc_page(i)
     if frame == 0 { return 0 }
     k.procs[i].frame = k.hhdm + frame
-    if k.procs[i].caps & CAP_IPC != 0 {
-        let mail = k.proc_page(i)
-        if mail == 0 { return 0 }
-        k.procs[i].mail = k.hhdm + mail
+    if k.procs[i].caps & (CAP_IPC | CAP_NET | CAP_NET_RAW) != 0 {
+        for m in 0..MAIL_SLOTS {
+            let mail = k.proc_page(i)
+            if mail == 0 { return 0 }
+            k.procs[i].mail[m] = k.hhdm + mail
+        }
     }
     let entry = k.load_elf(i, f)
     if entry == 0 { return 0 }

@@ -59,16 +59,28 @@ pub fn Kernel.syscall(mut k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
         13 => k.sys_file_remove(i, a, b)
         14 => k.sys_file_list(i, a, b)
         15 => k.sys_send(i, a, b, c)
-        16 => k.sys_recv(i, a, b)
+        16 => k.sys_recv(i, a, b, c, d)
         17 => k.sys_revoke(i, a, b)
         18 => k.sys_proc_info(i, a, b)
         19 => k.sys_info(i, a)
         20 => k.sys_power(i, a)
         21 => k.ms()
         22 => k.sys_args(i, a, b)
+        23 => k.sys_event(i, a)
+        24 => k.sys_frame_send(i, a, b)
+        25 => k.sys_frame_recv(i, a, b)
+        26 => if k.nic.ok { k.nic.mac } else { E_NOENT }
+        27 => k.sys_random(i, a, b)
+        28 => k.boot_time + k.ms() / 1000
+        29 => k.sys_rename(i, a, b, c, d)
+        30 => { k.fs_sync(); if k.persistent { 0 } else { 1 } }
+        31 => k.sys_service_set(i, a, b)
+        32 => k.sys_service_get(a)
+        33 => k.sys_policy(i, a, b)
         _ => E_NOSYS
     }
     if k.procs[i].state == READY {
+        k.procs[i].deadline = 0
         store64(frame + F_RAX * 8, r)
         return true
     }
@@ -104,19 +116,21 @@ priv fn Kernel.sys_read(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { 
 }
 
 priv fn Kernel.sys_spawn(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
-    if n < 80 || n > 80 + 4 * TEXT_MAX { return E_INVAL }
+    if n < 88 || n > 88 + 5 * TEXT_MAX { return E_INVAL }
     let m = k.scratch
     if !k.copy_in(i, ptr, n, m) { return E_FAULT }
     let pl = load64(m + 48)
     let wl = load64(m + 56)
     let al = load64(m + 64)
     let nl = load64(m + 72)
-    if pl > TEXT_MAX || wl > TEXT_MAX || al > TEXT_MAX || nl > TEXT_MAX || 80 + pl + wl + al + nl != n { return E_INVAL }
+    let tl = load64(m + 80)
+    if tl > TEXT_MAX || pl > TEXT_MAX || wl > TEXT_MAX || al > TEXT_MAX || nl > TEXT_MAX || 88 + pl + wl + al + nl + tl != n { return E_INVAL }
     let s = Spec {
         caps: load64(m), pages: load64(m + 8), procs: load64(m + 16),
         share: load64(m + 24), budget_ms: load64(m + 32), storage: load64(m + 40),
-        path: text_at(m + 80, pl), ws: text_at(m + 80 + pl, wl),
-        args: text_at(m + 80 + pl + wl, al), name: text_at(m + 80 + pl + wl + al, nl)
+        path: text_at(m + 88, pl), ws: text_at(m + 88 + pl, wl),
+        args: text_at(m + 88 + pl + wl, al), name: text_at(m + 88 + pl + wl + al, nl),
+        net: text_at(m + 88 + pl + wl + al + nl, tl)
     }
     k.spawn(i, s)
 }
@@ -221,38 +235,120 @@ priv fn Kernel.sys_file_list(k: Kernel, i: u64, f: u64, buf: u64) -> u64 needs {
     if k.copy_out(i, buf, 112, k.scratch) { 1 } else { E_FAULT }
 }
 
-/// send(pid, ptr, len): both ends need CAP_IPC. The kernel stamps the sender's pid.
+/// send(pid, ptr, len): the kernel stamps the sender's pid, so it cannot be forged.
 priv fn Kernel.sys_send(mut k: Kernel, i: u64, pid: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
-    if k.procs[i].caps & CAP_IPC == 0 { return E_PERM }
-    if n > MAIL_SIZE - 16 { return E_INVAL }
+    if n > MESSAGE_MAX { return E_INVAL }
     let j = k.find(pid)
-    if j >= MAX_PROCS || k.procs[j].mail == 0 || k.procs[j].caps & CAP_IPC == 0 { return E_NOPROC }
-    if k.procs[j].mail_count == MAIL_SLOTS { return E_AGAIN }
-    if !k.copy_in(i, ptr, n, k.scratch) { return E_FAULT }
-    let slot = k.procs[j].mail + (k.procs[j].mail_head + k.procs[j].mail_count) % MAIL_SLOTS * MAIL_SIZE
-    store64(slot, k.procs[i].pid)
-    store64(slot + 8, n)
-    Hal.copy(slot + 16, k.scratch, n)
-    k.procs[j].mail_count += 1
-    0
+    if j >= MAX_PROCS || k.procs[j].state == ZOMBIE { return E_NOPROC }
+    let me = k.procs[i].pid
+    if !may_send(k.service_of(me), k.procs[i].caps, k.service_of(pid), k.procs[j].caps) { return E_PERM }
+    if k.procs[j].mail[0] == 0 { return E_NOPROC }
+    for m in 0..MAIL_SLOTS {
+        let va = k.procs[j].mail[m]
+        if load64(va) == 0 {
+            if !k.copy_in(i, ptr, n, va + 24) { return E_FAULT }
+            store64(va + 8, n)
+            store64(va + 16, me)
+            store64(va, k.mail_seq)
+            k.mail_seq += 1
+            return 0
+        }
+    }
+    E_AGAIN
 }
 
-/// recv(buf, len) -> bytes stored: u64 sender, then the message
-priv fn Kernel.sys_recv(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
-    if k.procs[i].caps & CAP_IPC == 0 || k.procs[i].mail == 0 { return E_PERM }
-    if k.procs[i].mail_count == 0 {
+/// recv(buf, len, from or 0, ms) -> bytes stored: u64 sender, then the message
+priv fn Kernel.sys_recv(mut k: Kernel, i: u64, buf: u64, len: u64, from: u64, ms: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].mail[0] == 0 { return E_PERM }
+    let m = k.mail_find(i, from)
+    if m == MAIL_SLOTS {
+        // Waiting for a process that is gone would never end.
+        if from != 0 {
+            let j = k.find(from)
+            if j >= MAX_PROCS || k.procs[j].state == ZOMBIE { return E_NOPROC }
+        }
+        if k.timed_out(i, ms) { return E_AGAIN }
         k.procs[i].state = BLOCK_RECV
         return 0
     }
-    let slot = k.procs[i].mail + k.procs[i].mail_head * MAIL_SIZE
-    let n = load64(slot + 8)
+    let va = k.procs[i].mail[m]
+    let n = load64(va + 8)
     if len < n + 8 { return E_INVAL }
-    store64(k.scratch, load64(slot))
-    Hal.copy(k.scratch + 8, slot + 16, n)
-    if !k.copy_out(i, buf, n + 8, k.scratch) { return E_FAULT }
-    k.procs[i].mail_head = (k.procs[i].mail_head + 1) % MAIL_SLOTS
-    k.procs[i].mail_count -= 1
+    if !k.copy_out(i, buf, n + 8, va + 16) { return E_FAULT }
+    store64(va, 0)
     n + 8
+}
+
+/// event(ms) -> 1 message waiting, 2 frame waiting, 0 time over
+priv fn Kernel.sys_event(mut k: Kernel, i: u64, ms: u64) -> u64 needs { Hal, std.Unsafe } {
+    let r: u64 = 0
+    if k.mail_find(i, 0) < MAIL_SLOTS { r |= 1 }
+    if k.procs[i].caps & CAP_NET_RAW != 0 && k.nic.rx.done() { r |= 2 }
+    if r != 0 || k.timed_out(i, ms) { return r }
+    k.procs[i].state = BLOCK_EVENT
+    0
+}
+
+priv fn Kernel.sys_frame_send(mut k: Kernel, i: u64, ptr: u64, n: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_NET_RAW == 0 { return E_PERM }
+    if n < 14 || n > FRAME_MAX { return E_INVAL }
+    if !k.copy_in(i, ptr, n, k.scratch) { return E_FAULT }
+    if k.frame_send(n) { 0 } else { E_NOENT }
+}
+
+priv fn Kernel.sys_frame_recv(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.procs[i].caps & CAP_NET_RAW == 0 { return E_PERM }
+    if len < FRAME_MAX { return E_INVAL }
+    let n = k.frame_recv()
+    if n == 0 { return E_AGAIN }
+    if k.copy_out(i, buf, n, k.scratch) { n } else { E_FAULT }
+}
+
+/// random(buf, len <= 4096) -> 0, or 1 when the CPU has no random number generator
+priv fn Kernel.sys_random(mut k: Kernel, i: u64, buf: u64, len: u64) -> u64 needs { Hal, std.Unsafe } {
+    if len > PAGE { return E_INVAL }
+    for w in 0..(len + 7) / 8 { store64(k.scratch + w * 8, k.random()) }
+    if !k.copy_out(i, buf, len, k.scratch) { return E_FAULT }
+    if Hal.random() == 0 { 1 } else { 0 }
+}
+
+/// rename(from, to): replaces `to` in one step
+priv fn Kernel.sys_rename(mut k: Kernel, i: u64, a: u64, an: u64, b: u64, bn: u64) -> u64 needs { Hal, std.Unsafe } {
+    let from = k.text_arg(i, a, an)
+    let to = k.text_arg(i, b, bn)
+    let p = k.procs[i]
+    if !may_access(p.caps, p.ws, from, CAP_FS_WRITE) || !may_access(p.caps, p.ws, to, CAP_FS_WRITE) { return E_PERM }
+    let f = k.file_find(from)
+    if f >= MAX_FILES { return E_NOENT }
+    let g = k.file_find(to)
+    if k.files[f].ro || (g < MAX_FILES && k.files[g].ro) { return E_PERM }
+    k.file_rename(f, to)
+    0
+}
+
+/// service_set(number, pid): init names the process behind a service
+priv fn Kernel.sys_service_set(mut k: Kernel, i: u64, s: u64, pid: u64) -> u64 {
+    if k.procs[i].caps & CAP_ADMIN == 0 { return E_PERM }
+    if s == 0 || s >= SERVICES || k.find(pid) >= MAX_PROCS { return E_INVAL }
+    k.services[s] = pid
+    0
+}
+
+priv fn Kernel.sys_service_get(k: Kernel, s: u64) -> u64 {
+    if s == 0 || s >= SERVICES { return E_INVAL }
+    let j = k.find(k.services[s])
+    if j >= MAX_PROCS || k.procs[j].state == ZOMBIE { E_NOENT } else { k.services[s] }
+}
+
+/// policy(pid, buf[112]) for services: the caller's capabilities and network allowlist
+priv fn Kernel.sys_policy(k: Kernel, i: u64, pid: u64, buf: u64) -> u64 needs { Hal, std.Unsafe } {
+    if k.service_of(k.procs[i].pid) == 0 { return E_PERM }
+    let j = k.find(pid)
+    if j >= MAX_PROCS || k.procs[j].state == ZOMBIE { return E_NOPROC }
+    store64(k.scratch, k.procs[j].caps)
+    store64(k.scratch + 8, k.procs[j].net.len)
+    for t in 0..TEXT_MAX { store8(k.scratch + 16 + t, k.procs[j].net.bytes[t]) }
+    if k.copy_out(i, buf, 112, k.scratch) { 0 } else { E_FAULT }
 }
 
 priv fn Kernel.sys_revoke(mut k: Kernel, i: u64, pid: u64, mask: u64) -> u64 {
@@ -293,9 +389,10 @@ priv fn Kernel.sys_info(k: Kernel, i: u64, buf: u64) -> u64 needs { Hal, std.Uns
     if k.copy_out(i, buf, 64, k.scratch) { 0 } else { E_FAULT }
 }
 
-priv fn Kernel.sys_power(k: Kernel, i: u64, op: u64) -> u64 needs { Hal, std.Unsafe } {
+priv fn Kernel.sys_power(mut k: Kernel, i: u64, op: u64) -> u64 needs { Hal, std.Unsafe } {
     if k.procs[i].caps & CAP_POWER == 0 { return E_PERM }
     if op > 1 { return E_INVAL }
+    k.fs_sync()
     if op == 1 {
         puts("[kernel] reboot\n")
         Hal.reset()

@@ -18,7 +18,8 @@ test "permissions map to capabilities" {
 test "anything not understood is refused" {
     let head = "[agent]\nname = \"a\"\n"
     assert why(head) == "accepted"
-    assert why("${head}[permissions]\nnetwork = \"allowlist\"\n") == "unknown setting network in [permissions]"
+    assert why("${head}[permissions]\nnetwork = \"allowlist\"\n").starts_with("network must be")
+    assert why("${head}[permissions]\nsecrets = \"all\"\n") == "unknown setting secrets in [permissions]"
     assert why("${head}[budget]\n") == "unknown section [budget]"
     assert why("${head}[resources]\ncpu_percent = 0\n") == "number must be from 1 to 100"
     assert why("${head}[resources]\nmemory_mb = -1\n") == "expected a number"
@@ -26,4 +27,9 @@ test "anything not understood is refused" {
     assert why("${head}junk\n") == "expected key = value"
     assert why("[agent]\nname = \"../x\"\n") != "accepted"
     assert why("[agent]\nname = \"a\"\nprogram = \"/agents/b/x\"\n") != "accepted"
+}
+
+test "network lists" {
+    for good in ["example.com:80", "listen:8080", "ping:10.0.2.2", "10.0.2.2:65535"] { assert destination_ok(good) }
+    for bad in ["", ":80", "a", "a:", "a:0", "a:080", "a:65536", "A.com:80", "a b:80", "http://a:80", "ping:", "*"] { assert !destination_ok(bad) }
 }

@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """Boot BloodOS in QEMU and drive it over the serial console, as a user would.
 
-    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench]     (default: all, two at a time)
+    boot_test.py [bios] [uefi] [panic] [trap] [agents] [bench] [disk] [crash] [net]     (default: all, two at a time)
 """
-import concurrent.futures, os, re, subprocess, sys, tempfile, threading, time, pathlib
+import concurrent.futures, hashlib, http.server, os, pathlib, random, re, socket, subprocess, sys, tempfile, threading, time, urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 OVMF = os.environ.get("OVMF", "/usr/share/ovmf/OVMF.fd")
 
 
 class VM:
-    def __init__(self, iso, *extra, memory="256"):
+    def __init__(self, iso, *extra, memory="256", nic="none"):
         self.p = subprocess.Popen(
             ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", memory, "-cdrom", str(ROOT / iso),
-             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot", *extra],
+             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", nic, "-no-reboot", *extra],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.text, self.at = "", 0
         threading.Thread(target=self._pump, daemon=True).start()
@@ -30,7 +30,7 @@ class VM:
                 self.at = m.end()
                 return m
             if dead or time.time() > end:
-                raise AssertionError(f"no {pattern!r} in:\n{self.text[-2500:]}")
+                raise AssertionError(f"no {pattern!r}{' (machine stopped)' if dead else ''} in:\n{self.text[-2500:]}")
             time.sleep(0.02)
 
     def run(self, line, *patterns, timeout=10):
@@ -41,6 +41,10 @@ class VM:
     def close(self):
         self.p.kill()
         self.p.wait()
+        try:
+            self.p.stdin.close()
+        except BrokenPipeError:
+            pass
 
 
 def session(vm):
@@ -52,7 +56,7 @@ def session(vm):
     vm.run("hello one two", r"^Hello from user mode, pid \d+", "^  arg: one$", "^  arg: two$")
     vm.run("write /tmp/note some text", )
     vm.run("cat /tmp/note", "^some text$")
-    vm.run("ls", r"/system/bin/init$", r"/tmp/note$")
+    vm.run("ls", r"/tmp/note$", r"/system/bin/init$")
     vm.run("rm /tmp/note")
     vm.run("cat /tmp/note", "not found")
     vm.run("rm /system/bin/sh", "permission denied")
@@ -164,7 +168,206 @@ def bench():
         vm.close()
 
 
-CASES = {"bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
+def blank(path):
+    with open(path, "wb") as f:
+        f.truncate(32 << 20)
+
+
+def with_disk(path, **kw):
+    return VM("build/bloodos.iso", "-drive", f"file={path},format=raw,if=virtio,cache=writeback", **kw)
+
+
+def off(vm):
+    vm.p.stdin.write(b"shutdown\r")
+    vm.p.stdin.flush()
+    vm.expect("power off")
+    vm.p.wait(10)
+
+
+def disk():
+    """Files survive a power-off; a foreign disk is left alone."""
+    with tempfile.TemporaryDirectory() as d:
+        img = f"{d}/disk"
+        blank(img)
+        vm = with_disk(img)
+        try:
+            vm.expect("blank disk formatted", 25)
+            vm.expect(r"^bloodos:~\$ ")
+            vm.run("write /notes/one first")
+            vm.run("write /notes/one second")
+            vm.run("write /gone x")
+            vm.run("write /tmp/t temporary")
+            vm.run("cp /system/bin/hello /bin/hello")
+            vm.run("mv /notes/one /notes/two")
+            vm.run("rm /gone")
+            off(vm)
+        finally:
+            vm.close()
+        vm = with_disk(img)
+        try:
+            vm.expect(r"disk ready, 2 files", 25)
+            vm.expect(r"^bloodos:~\$ ")
+            vm.run("cat /notes/two", "^second$")
+            for gone in ("/notes/one", "/gone", "/tmp/t"):
+                vm.run(f"cat {gone}", "not found")
+            vm.run("/bin/hello again", "^  arg: again$")
+        finally:
+            vm.close()
+        with open(img, "r+b") as f:
+            f.write(b"some other filesystem")
+        before = hashlib.sha256(open(img, "rb").read()).digest()
+        vm = with_disk(img)
+        try:
+            vm.expect("holds something else, not touching it", 25)
+            vm.expect(r"^bloodos:~\$ ")
+            vm.run("write /x y")
+            vm.run("sync", "no disk")
+            off(vm)
+        finally:
+            vm.close()
+        assert hashlib.sha256(open(img, "rb").read()).digest() == before, "foreign disk was written"
+    return "files survive power-off, foreign disk untouched"
+
+
+def crash():
+    """Kill the machine at random moments while it saves. Each file must be one whole version."""
+    rng = random.Random(1)
+    seen, last = set(), {"a": 0, "b": 0}
+    with tempfile.TemporaryDirectory() as d:
+        img = f"{d}/disk"
+        blank(img)
+        n = 0
+        for round in range(8):
+            vm = with_disk(img)
+            try:
+                vm.expect(r"^bloodos:~\$ ", 25)
+                for name in "ab":
+                    if last[name]:
+                        got = int(vm.run(f"cat /{name}", r"^v(\d+)-(?:x{150})$")[0].group(1))
+                        # What was synced may not be lost; what was in flight may be there or not.
+                        assert last[name] <= got <= n, f"/{name}: synced {last[name]}, found {got}, wrote {n}"
+                        seen.add(got)
+                if round:
+                    # A file of 32 blocks: also all old or all new.
+                    size = vm.run("ls", r"^(\d+) +/c$")[0].group(1)
+                    sizes = [str((ROOT / "build" / p).stat().st_size) for p in ("hello", "spin")]
+                    assert size in sizes, f"/c has {size} bytes"
+                    if size == sizes[0]:
+                        vm.run("/c whole", "^  arg: whole$")
+                n += 1
+                for name in "ab":
+                    vm.run(f"write /{name} v{n}-{'x' * 150}")
+                vm.run("cp /system/bin/hello /c")
+                vm.run("sync", "^saved$")
+                last = {"a": n, "b": n}
+                # Paced by the prompt: the serial line has no flow control, so typing ahead loses keys.
+                cut = threading.Timer(rng.uniform(0.1, 1.5), vm.p.kill)
+                cut.start()
+                try:
+                    while True:
+                        n += 1
+                        for name in "ab":
+                            vm.run(f"write /{name} v{n}-{'x' * 150}")
+                        vm.run(f"cp /system/bin/{'hello' if n % 2 else 'spin'} /c")
+                        vm.run("sync")
+                except (AssertionError, OSError):
+                    assert vm.p.wait(5) != 0
+                cut.join()
+            finally:
+                vm.close()
+        # Damage the current copy of the slots. An older state may come back, but never bad data, and
+        # never without a warning.
+        with open(img, "r+b") as f:
+            data = f.read()
+            for slot in range(4):
+                gens = [int.from_bytes(data[(8 + slot * 66 + c * 33) * 4096 + 16:][:8], "little") for c in (0, 1)]
+                if min(gens) > 0:
+                    f.seek((8 + slot * 66 + gens.index(max(gens)) * 33) * 4096 + 600)
+                    f.write(b"\xff" * 64)
+        vm = with_disk(img)
+        try:
+            vm.expect(r"WARNING: \d+ damaged copies ignored", 25)
+            vm.expect(r"^bloodos:~\$ ")
+            vm.run("cat /a", r"^(v\d+-x{150}|/a: not found)$")
+        finally:
+            vm.close()
+    return f"8 power cuts, {len(seen)} different versions found, none torn or lost, damage reported"
+
+
+class Site(http.server.BaseHTTPRequestHandler):
+    big = bytes(random.Random(7).choices(b"abcdefghijklmnopqrstuvwxyz\n", k=99_999)) + b"\n"
+
+    def do_GET(self):
+        body = self.big if self.path == "/big" else b"hello from the host\n"
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
+
+
+def net():
+    """DHCP, ping, HTTP both ways, and an agent that may reach exactly one address."""
+    site = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Site)
+    threading.Thread(target=site.serve_forever, daemon=True).start()
+    port = site.server_address[1]
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        inbound = s.getsockname()[1]
+    vm = VM("build/bloodos.iso", nic=f"user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:{inbound}-:8080")
+    try:
+        vm.expect(r"^bloodos:~\$ ", 25)
+        end = time.time() + 10
+        while "no address" in vm.run("net", r"^(address 10\.0\.2\.15 .*|no address yet)$")[0].group(0):
+            assert time.time() < end, "no DHCP lease"
+        vm.run("net ping 10.0.2.2", r"^10\.0\.2\.2 answered in \d+ ms$")
+        vm.run(f"net get http://10.0.2.2:{port}/", r"^HTTP/1\.0 200 OK$", "^hello from the host$")
+        t = time.time()
+        vm.run(f"net get http://10.0.2.2:{port}/big /big", r"200 OK, 100000 bytes saved to /big", timeout=30)
+        t = time.time() - t
+        start = vm.at
+        vm.run("cat /big", timeout=30)
+        assert Site.big.decode() in vm.text[start:], "the download differs"
+        vm.run("net get http://10.0.2.2:1/", "no answer or refused", timeout=15)
+        # The shell writes one line at a time, so fetch the configuration instead.
+        conf = (f'[agent]\nname = "probe"\nprogram = "/system/bin/netprobe"\n'
+                f'args = "10.0.2.2:{port} 10.0.2.2:80 example.com:80"\n[permissions]\nnetwork = "10.0.2.2:{port}"\n').encode()
+        Site.big, old = conf, Site.big
+        vm.run(f"net get http://10.0.2.2:{port}/big /config/agents/probe.toml", "saved to")
+        Site.big = old
+        vm.run("bloodctl agent inspect probe", rf"^NETWORK +10\.0\.2\.2:{port}$")
+        vm.run("bloodctl agent start probe", "started")
+        end = time.time() + 15
+        while "not found" in vm.run("cat /agents/probe/log", r"^(raw .*|.*not found)$")[0].group(0):
+            assert time.time() < end, "the probe did not finish"
+            time.sleep(0.2)
+        vm.run("cat /agents/probe/log", rf"^10\.0\.2\.2:{port} connected$", r"^10\.0\.2\.2:80 permission denied$",
+               "^example.com:80 permission denied$", "^ping -1$", "^listen -1$", "^foreign hidden$", "^raw -1$")
+        # A background program prints whenever it runs, so the prompt may come first.
+        vm.p.stdin.write(b"net serve 8080 &\r")
+        vm.p.stdin.flush()
+        vm.expect("serving /www on port 8080")
+        for _ in range(12):
+            with urllib.request.urlopen(f"http://127.0.0.1:{inbound}/", timeout=10) as r:
+                assert b"BloodOS is up" in r.read()
+        # The service is only a process: it can die and come back.
+        pid = vm.run("ps", r"^(\d+) .* netd$")[0].group(1)
+        vm.run(f"kill {pid}")
+        end = time.time() + 10
+        while not vm.run("net", r"^(address .*|no address yet|net: network is down)$")[0].group(0).startswith("address"):
+            assert time.time() < end, "the network did not come back"
+            time.sleep(0.2)
+        vm.run(f"net get http://10.0.2.2:{port}/", "^hello from the host$")
+        off(vm)
+        return f"DHCP, ping, 100 kB download ({t:.1f} s), 12 inbound requests, allowlist enforced, service restarts"
+    finally:
+        vm.close()
+        site.shutdown()
+
+
+CASES = {"disk": disk, "crash": crash, "net": net, "bios": bios, "uefi": uefi, "panic": panic, "trap": trap, "agents": agents, "bench": bench}
 names = sys.argv[1:] or list(CASES)
 failed = 0
 with concurrent.futures.ThreadPoolExecutor(2) as pool:

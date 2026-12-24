@@ -16,7 +16,7 @@ BloodOS is an independent, open-source, AI-native operating system written prima
 
 ## Working here
 
-- `make test` = `blood check`, unit and property tests, and four QEMU boots. All must pass.
+- `make test` = `blood check`, unit and property tests, and the QEMU boots. All must pass.
 - The kernel has no heap: `Vec`, growing `str` and string interpolation do not link there.
   `tools/image-builder/bloodc.py` rejects any new external symbol.
 - Arithmetic is checked, and an overflow in the kernel is a panic. Range-check user values first.

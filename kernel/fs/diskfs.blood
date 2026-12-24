@@ -1,0 +1,185 @@
+namespace kernel
+
+// Persistent files. RAM is the working copy; the disk holds two copies of every file slot.
+//
+//   block 0                superblock: magic, version
+//   block 8 + slot*66      copy A: header block, 32 data blocks
+//   block 8 + slot*66 + 33 copy B
+//
+// A save writes the data and then the header into the copy that is NOT current, with a higher
+// generation and checksums over both. A crash at any point leaves the other copy intact, so each
+// save happens completely or not at all. Loading takes the newest copy whose checksums match.
+//
+// The other copy is the slot's previous state, not a mirror. If the disk damages the current copy
+// later on, the file goes back to that state or is gone. That is reported at boot, never hidden.
+pub const DISK_SLOTS: u64 = 96
+const COPY_BLOCKS: u64 = 33
+const DISK_BLOCKS: u64 = 6344
+const SUPER_MAGIC: u64 = 0x31_5346_444f_4f4c42
+const SLOT_MAGIC: u64 = 0x544f_4c53_444f_4f4c
+
+/// Position-dependent 64-bit checksum of `n` bytes (a multiple of 8). Detects damage, not tampering.
+pub fn checksum(seed: u64, addr: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let h = seed ^ 0xcbf2_9ce4_8422_2325
+    for i in 0..n / 8 {
+        h = (h ^ load64(addr + i * 8)).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+        h = h ^ (h >> 29)
+    }
+    h
+}
+
+/// Files under /tmp are never saved.
+pub fn persists(p: Text) -> bool { !path_within(p, Text.of("/tmp")) }
+
+priv fn copy_block(slot: u64, copy: u64) -> u64 { 8 + slot * 2 * COPY_BLOCKS + copy * COPY_BLOCKS }
+
+/// Attach the disk: load it, format it if it is blank, and leave any other disk untouched.
+pub fn Kernel.fs_attach(mut k: Kernel) needs { Hal, std.Unsafe } {
+    if !k.disk.ok {
+        puts("[fs] no disk: files last until power-off\n")
+        return
+    }
+    if k.disk.blocks < DISK_BLOCKS {
+        puts("[fs] disk smaller than 25 MiB ignored\n")
+        return
+    }
+    k.io = k.page()
+    let va = k.hhdm + k.io
+    if k.io == 0 || !k.disk_read(0, k.io) { return }
+    if load64(va) != SUPER_MAGIC {
+        for i in 0..PAGE / 8 {
+            if load64(va + i * 8) != 0 {
+                puts("[fs] the disk holds something else, not touching it\n")
+                return
+            }
+        }
+        store64(va, SUPER_MAGIC)
+        store64(va + 8, 1)
+        if !k.disk_write(0, k.io) || !k.disk_flush() { return }
+        puts("[fs] blank disk formatted\n")
+    } else if load64(va + 8) != 1 {
+        puts("[fs] unknown disk version, not touching it\n")
+        return
+    }
+    let files: u64 = 0
+    for f in 0..DISK_SLOTS {
+        let gens: [u64; 2] = [k.header_gen(f, 0), k.header_gen(f, 1)]
+        let first: u64 = if gens[1] > gens[0] { 1 } else { 0 }
+        for c in [first, 1 - first] {
+            if gens[c] != 0 && !k.files[f].used && k.files[f].gen == 0 {
+                if k.load_slot(f, c) { k.files[f].copy = c } else { k.damaged += 1 }
+            }
+        }
+        k.disk_gen = std.num.max(k.disk_gen, std.num.max(gens[0], gens[1]))
+        if k.files[f].used {
+            // A crash during a rename can leave two slots with one path. The newer one wins.
+            for g in 0..f {
+                if k.files[g].used && k.files[g].path.same(k.files[f].path) {
+                    k.file_remove(if k.files[g].gen < k.files[f].gen { g } else { f })
+                }
+            }
+        }
+    }
+    if !k.disk.ok { return }
+    k.persistent = true
+    for f in 0..DISK_SLOTS {
+        if k.files[f].used { files += 1 }
+    }
+    puts("[fs] disk ready, ")
+    put_u64(files)
+    puts(" files\n")
+    if k.damaged > 0 {
+        puts("[fs] WARNING: ")
+        put_u64(k.damaged)
+        puts(" damaged copies ignored, some files may be older or missing\n")
+    }
+}
+
+/// Generation of a slot copy whose header is intact, or 0. Leaves the header in the I/O page.
+priv fn Kernel.header_gen(mut k: Kernel, f: u64, c: u64) -> u64 needs { Hal, std.Unsafe } {
+    let va = k.hhdm + k.io
+    if !k.disk_read(copy_block(f, c), k.io) { return 0 }
+    if load64(va) != SLOT_MAGIC || load64(va + 8) != checksum(f, va + 16, PAGE - 16) {
+        // A copy that was never written is all zeros.
+        if load64(va) != 0 || load64(va + 8) != 0 { k.damaged += 1 }
+        return 0
+    }
+    load64(va + 16)
+}
+
+/// Header: magic, header checksum, generation, used, size, path length, data checksum, path bytes.
+priv fn Kernel.load_slot(mut k: Kernel, f: u64, c: u64) -> bool needs { Hal, std.Unsafe } {
+    let gen = k.header_gen(f, c)
+    if gen == 0 { return false }
+    let va = k.hhdm + k.io
+    if load64(va + 24) == 0 {
+        k.files[f] = File { gen }
+        return true
+    }
+    let size = load64(va + 32)
+    let plen = load64(va + 40)
+    let want = load64(va + 48)
+    if size > FILE_PAGES * PAGE || plen > TEXT_MAX { return false }
+    let path = text_at(va + 56, plen)
+    if !path_ok(path) { return false }
+    k.files[f] = File { used: true, path, size, gen }
+    let sum: u64 = 0
+    for g in 0..(size + PAGE - 1) / PAGE {
+        let pa = k.page()
+        k.files[f].pages[g] = pa
+        if pa == 0 || !k.disk_read(copy_block(f, c) + 1 + g, pa) {
+            k.file_drop(f)
+            return false
+        }
+        sum = checksum(sum, k.hhdm + pa, PAGE)
+    }
+    if sum != want {
+        k.file_drop(f)
+        return false
+    }
+    true
+}
+
+/// Write slot `f` to its other copy. False when it did not reach the disk.
+pub fn Kernel.save_slot(mut k: Kernel, f: u64) -> bool needs { Hal, std.Unsafe } {
+    k.files[f].dirty = false
+    if !k.persistent || f >= DISK_SLOTS { return false }
+    let file = k.files[f]
+    let keep = file.used && persists(file.path)
+    // Nothing to erase: a temporary file that never reached the disk.
+    if !keep && file.gen == 0 { return true }
+    let c = 1 - file.copy
+    let sum: u64 = 0
+    if keep {
+        for g in 0..(file.size + PAGE - 1) / PAGE {
+            let pa = if file.pages[g] == 0 { k.zero_page } else { file.pages[g] }
+            sum = checksum(sum, k.hhdm + pa, PAGE)
+            if !k.disk_write(copy_block(f, c) + 1 + g, pa) { return false }
+        }
+        if !k.disk_flush() { return false }
+    }
+    let va = k.hhdm + k.io
+    Hal.zero(va, PAGE)
+    store64(va, SLOT_MAGIC)
+    store64(va + 16, k.disk_gen + 1)
+    if keep {
+        store64(va + 24, 1)
+        store64(va + 32, file.size)
+        store64(va + 40, file.path.len)
+        store64(va + 48, sum)
+        for j in 0..file.path.len { store8(va + 56 + j, file.path.bytes[j]) }
+    }
+    store64(va + 8, checksum(f, va + 16, PAGE - 16))
+    if !k.disk_write(copy_block(f, c), k.io) || !k.disk_flush() { return false }
+    k.disk_gen += 1
+    k.files[f].gen = k.disk_gen
+    k.files[f].copy = c
+    true
+}
+
+/// Save every changed file.
+pub fn Kernel.fs_sync(mut k: Kernel) needs { Hal, std.Unsafe } {
+    for f in 0..DISK_SLOTS {
+        if k.files[f].dirty { let _ = k.save_slot(f) }
+    }
+}

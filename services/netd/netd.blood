@@ -1,0 +1,711 @@
+namespace netd
+
+// The network service: the only process that sees frames. Programs talk to it by message
+// (docs/network.md). It asks the kernel who is calling and what that process may reach, so a
+// program cannot claim another identity or widen its own allowlist.
+
+const E_PERM: i64 = -1
+const E_NOENT: i64 = -2
+const E_INVAL: i64 = -3
+const E_LIMIT: i64 = -4
+const E_AGAIN: i64 = -5
+const E_RESET: i64 = -10
+const E_REFUSED: i64 = -11
+const E_NONAME: i64 = -12
+const E_DOWN: i64 = -13
+
+priv const MAX_CONNS: u64 = 24
+priv const MAX_PER_PROCESS: u64 = 8
+priv const MAX_BACKLOG: u64 = 6
+priv const DATA_MAX: u64 = 4000
+
+@derive(Copy, Eq)
+enum Want { Nothing, Open, Send, Recv, Accept }
+
+struct Conn {
+    id: u64
+    pid: u64
+    tcp: Tcp
+    ip: u64
+    lport: u64
+    rport: u64
+    /// Listener this came in on, until a program accepts it.
+    listener: u64 = 0
+    /// The program closed it; `gone_at` is when we stop being polite.
+    released: bool = false
+    gone_at: u64 = 0
+    want: Want = .Nothing
+    tag: u64 = 0
+    deadline: u64 = 0
+    max: u64 = 0
+    data: Vec<u8> = []
+}
+
+struct Listener { id: u64, pid: u64, port: u64, waiting: bool = false, tag: u64 = 0, deadline: u64 = 0 }
+
+/// A name lookup or a ping in progress.
+struct Job {
+    ping: bool
+    pid: u64
+    tag: u64
+    port: u64
+    ip: u64 = 0
+    query: Vec<u8> = []
+    sport: u64 = 0
+    id: u64 = 0
+    tries: u64 = 0
+    next_at: u64 = 0
+    deadline: u64
+    started: u64 = 0
+}
+
+struct Neighbour { ip: u64, mac: u64 }
+struct Held { hop: u64, packet: Vec<u8>, until: u64 }
+struct Letter { pid: u64, data: Vec<u8>, until: u64 }
+
+struct Net {
+    mac: u64
+    now: u64 = 1
+    lease: Lease = Lease {}
+    up: bool = false
+    xid: u64 = 0
+    offer: Lease = Lease {}
+    dhcp_at: u64 = 0
+    dhcp_wait: u64 = 1000
+    expires: u64 = 0
+    next_id: u64 = 1
+    ip_id: u64 = 1
+    conns: Vec<Conn> = []
+    listeners: Vec<Listener> = []
+    jobs: Vec<Job> = []
+    neighbours: Vec<Neighbour> = []
+    held: Vec<Held> = []
+    letters: Vec<Letter> = []
+    sent: u64 = 0
+    received: u64 = 0
+}
+
+priv fn random() -> u64 needs { bloodos.Sys } {
+    let b: [u8; 8] = [0; 8]
+    let _ = bloodos.Sys.random(mut b)
+    bloodos.word(b, 0)
+}
+
+priv fn sooner(a: u64, b: u64) -> u64 { if a == 0 { b } else if b == 0 { a } else { std.num.min(a, b) } }
+
+// ---- replies ----
+
+priv fn Net.reply(mut n: Net, pid: u64, tag: u64, status: i64, data: [u8]) needs { bloodos.Sys } {
+    let m = std.bytes.Bytes.new()
+    m.push_u64_le(tag)
+    m.push_u64_le(status.to_u64())
+    let v: Vec<u8> = m.view_of().to_vec()
+    append(mut v, data)
+    // A full mailbox is retried for a while; a caller that is gone is forgotten.
+    if bloodos.Sys.send(pid, v) == E_AGAIN && n.letters.len() < 32 {
+        n.letters.push(Letter { pid, data: move v, until: n.now + 2000 })
+    }
+}
+
+/// Answer the request a connection is holding.
+priv fn Net.answer(mut n: Net, i: u64, status: i64, data: [u8]) needs { bloodos.Sys } {
+    let pid = n.conns[i].pid
+    let tag = n.conns[i].tag
+    n.conns[i].want = .Nothing
+    n.reply(pid, tag, status, data)
+}
+
+// ---- sending ----
+
+priv fn Net.frame(mut n: Net, dst: u64, kind: u64, body: [u8]) needs { bloodos.Sys } {
+    n.sent += 1
+    let _ = bloodos.Sys.frame_send(ethernet(dst, n.mac, kind, body))
+}
+
+priv fn Net.send_ip(mut n: Net, dst: u64, proto: u64, body: [u8]) needs { bloodos.Sys } {
+    if !n.up { return }
+    n.ip_id += 1
+    let packet = ip_packet(n.lease.ip, dst, proto, n.ip_id, body)
+    let hop = if (dst ^ n.lease.ip) & n.lease.mask == 0 { dst } else { n.lease.gateway }
+    for i in 0..n.neighbours.len() {
+        if n.neighbours[i].ip == hop {
+            let mac = n.neighbours[i].mac
+            n.frame(mac, 0x0800, packet)
+            return
+        }
+    }
+    if hop == 0 || n.held.len() >= 32 { return }
+    n.held.push(Held { hop, packet, until: n.now + 1000 })
+    let ask = arp_packet(false, n.mac, n.lease.ip, 0, hop)
+    n.frame(BROADCAST, 0x0806, ask)
+}
+
+priv fn Net.send_segments(mut n: Net, i: u64) needs { bloodos.Sys } {
+    let now = n.now
+    let ip = n.conns[i].ip
+    let lport = n.conns[i].lport
+    let rport = n.conns[i].rport
+    for s in move n.conns[i].tcp.poll(now) {
+        let p = tcp_packet(n.lease.ip, ip, lport, rport, s)
+        n.send_ip(ip, 6, p)
+    }
+}
+
+priv fn Net.dhcp(mut n: Net) needs { bloodos.Sys } {
+    if n.up && n.now >= n.expires {
+        n.up = false
+        n.offer = Lease {}
+        bloodos.println("[net] lease expired")
+    }
+    let m = dhcp_message(n.xid, n.mac, n.offer.ip, n.offer.server)
+    let u = udp_packet(0, 0xffff_ffff, 68, 67, m)
+    n.ip_id += 1
+    let p = ip_packet(0, 0xffff_ffff, 17, n.ip_id, u)
+    n.frame(BROADCAST, 0x0800, p)
+    // An offer nobody confirms is dropped, and the search starts over.
+    if !n.up { n.offer = Lease {} }
+    n.dhcp_at = n.now + n.dhcp_wait
+    n.dhcp_wait = std.num.min(n.dhcp_wait * 2, 30_000)
+}
+
+// ---- receiving ----
+
+priv fn Net.on_arp(mut n: Net, b: [u8]) needs { bloodos.Sys } {
+    let .Some(a) = parse_arp(b) else { return }
+    if !n.up || a.ip == 0 || a.ip == n.lease.ip || (a.ip ^ n.lease.ip) & n.lease.mask != 0 || a.target != n.lease.ip { return }
+    let asked = false
+    for h in n.held {
+        if h.hop == a.ip { asked = true }
+    }
+    // Unrequested answers are ignored; a request to us tells where to answer.
+    if a.reply && !asked { return }
+    let known = false
+    for i in 0..n.neighbours.len() {
+        if n.neighbours[i].ip == a.ip {
+            n.neighbours[i].mac = a.mac
+            known = true
+        }
+    }
+    if !known {
+        if n.neighbours.len() >= 32 { n.neighbours = [] }
+        n.neighbours.push(Neighbour { ip: a.ip, mac: a.mac })
+    }
+    if !a.reply {
+        let r = arp_packet(true, n.mac, n.lease.ip, a.mac, a.ip)
+        n.frame(a.mac, 0x0806, r)
+    }
+    let rest: Vec<Held> = []
+    let ready: Vec<Held> = []
+    for h in move std.mem.take(mut n.held) { if h.hop == a.ip { ready.push(h) } else { rest.push(h) } }
+    n.held = move rest
+    for h in move ready { n.frame(a.mac, 0x0800, h.packet) }
+}
+
+priv fn Net.on_dhcp(mut n: Net, b: [u8]) needs { bloodos.Sys } {
+    let .Some(l) = parse_dhcp(n.xid, n.mac, b) else { return }
+    if l.ip == 0 || l.server == 0 { return }
+    if l.kind == 2 && !n.up && n.offer.ip == 0 {
+        n.offer = Lease { ip: l.ip, server: l.server }
+        let m = dhcp_message(n.xid, n.mac, l.ip, l.server)
+        let u = udp_packet(0, 0xffff_ffff, 68, 67, m)
+        let p = ip_packet(0, 0xffff_ffff, 17, 1, u)
+        n.frame(BROADCAST, 0x0800, p)
+    }
+    if l.kind == 5 {
+        let seconds = std.num.clamp(l.seconds, 60, 30 * 86400)
+        let first = !n.up
+        n.lease = Lease { ip: l.ip, mask: l.mask, gateway: l.gateway, dns: l.dns, server: l.server, seconds, kind: 5 }
+        n.offer = Lease { ip: l.ip, server: l.server }
+        n.up = true
+        n.expires = n.now + seconds * 1000
+        n.dhcp_at = n.now + seconds * 500
+        n.dhcp_wait = 1000
+        if first { bloodos.println("[net] address ${show_ip(l.ip)}, gateway ${show_ip(l.gateway)}") }
+    }
+    if l.kind == 6 {
+        n.up = false
+        n.offer = Lease {}
+    }
+}
+
+priv fn Net.on_dns(mut n: Net, src: u64, dport: u64, b: [u8]) needs { bloodos.Sys } {
+    if src != n.lease.dns { return }
+    for i in 0..n.jobs.len() {
+        if n.jobs[i].ip == 0 && n.jobs[i].sport == dport {
+            let .Some(ip) = parse_dns(n.jobs[i].query, b) else { return }
+            let j = n.jobs.remove(i) catch { _ => return }
+            if ip == 0 { n.reply(j.pid, j.tag, E_NONAME, []) } else { n.resolved(move j, ip) }
+            return
+        }
+    }
+}
+
+priv fn Net.on_icmp(mut n: Net, src: u64, b: [u8]) needs { bloodos.Sys } {
+    if b.len() < 8 || fold(sum16(0, b)) != 0 { return }
+    if b[0] == 8 && b[1] == 0 {
+        let r: Vec<u8> = b.to_vec()
+        r[0] = 0
+        r[2] = 0
+        r[3] = 0
+        let c = fold(sum16(0, r))
+        r[2] = (c >> 8).to_u8()
+        r[3] = c.to_u8()
+        n.send_ip(src, 1, r)
+    }
+    if b[0] == 0 {
+        for i in 0..n.jobs.len() {
+            if n.jobs[i].ping && n.jobs[i].ip == src && n.jobs[i].id == be16(b, 4) {
+                let j = n.jobs.remove(i) catch { _ => return }
+                let text = "${show_ip(src)} answered in ${n.now - j.started} ms"
+                n.reply(j.pid, j.tag, 0, std.bytes.of_str(text))
+                return
+            }
+        }
+    }
+}
+
+priv fn Net.on_tcp(mut n: Net, src: u64, b: [u8]) needs { bloodos.Sys } {
+    let .Some(p) = parse_tcp(src, n.lease.ip, b) else { return }
+    let now = n.now
+    for i in 0..n.conns.len() {
+        if n.conns[i].ip == src && n.conns[i].rport == p.sport && n.conns[i].lport == p.dport {
+            n.conns[i].tcp.on_segment(p.seg, now)
+            return
+        }
+    }
+    if p.seg.flags & (SYN | ACK | RST) == SYN {
+        for l in 0..n.listeners.len() {
+            if n.listeners[l].port == p.dport {
+                let id = n.listeners[l].id
+                let pid = n.listeners[l].pid
+                let queued: u64 = 0
+                for c in n.conns { if c.listener == id { queued += 1 } }
+                // Over the limit the SYN is dropped; the other side tries again.
+                if queued >= MAX_BACKLOG || n.conns.len() >= MAX_CONNS { return }
+                let isn = random().to_u32()
+                n.conns.push(Conn {
+                    id: n.next_id, pid, tcp: Tcp.accept(isn, p.seg, now), ip: src, lport: p.dport, rport: p.sport, listener: id
+                })
+                n.next_id += 1
+                return
+            }
+        }
+    }
+    if p.seg.flags & RST == 0 {
+        let used = p.seg.data.len() + if p.seg.flags & SYN != 0 { 1 } else { 0 } + if p.seg.flags & FIN != 0 { 1 } else { 0 }
+        let r = if p.seg.flags & ACK != 0 {
+            Segment { seq: p.seg.ack, flags: RST, data: [] }
+        } else {
+            Segment { ack: p.seg.seq.wrapping_add(used.to_u32()), flags: RST | ACK, data: [] }
+        }
+        let out = tcp_packet(n.lease.ip, src, p.dport, p.sport, r)
+        n.send_ip(src, 6, out)
+    }
+}
+
+priv fn Net.on_frame(mut n: Net, f: [u8]) needs { bloodos.Sys } {
+    if f.len() < 34 { return }
+    n.received += 1
+    let kind = be16(f, 12)
+    let b = f[14..f.len()]
+    if kind == 0x0806 { n.on_arp(b) }
+    if kind != 0x0800 { return }
+    let .Some(h) = parse_ip(b) else { return }
+    let body = b[h.from..h.to]
+    if h.proto == 17 {
+        let .Some(u) = parse_udp(h.src, h.dst, body) else { return }
+        if u.dport == 68 && u.sport == 67 { n.on_dhcp(body[8..u.to]) }
+        else if n.up && h.dst == n.lease.ip && u.sport == 53 { n.on_dns(h.src, u.dport, body[8..u.to]) }
+        return
+    }
+    if !n.up || h.dst != n.lease.ip { return }
+    if h.proto == 1 { n.on_icmp(h.src, body) }
+    if h.proto == 6 { n.on_tcp(h.src, body) }
+}
+
+// ---- requests ----
+
+/// The caller's allowlist, or `.None` when it may not use the network (any more).
+priv fn policy(pid: u64) -> Option<str> needs { bloodos.Sys } {
+    let b: [u8; 112] = [0; 112]
+    if bloodos.Sys.policy(pid, mut b) < 0 { return .None }
+    if bloodos.word(b, 0) & bloodos.NET == 0 { return .None }
+    .Some(std.text.from_utf8_lossy(b[16..16 + std.num.min(bloodos.word(b, 1), 96)]))
+}
+
+priv fn Net.used_by(n: Net, pid: u64) -> u64 {
+    let c: u64 = 0
+    for x in n.conns { if x.pid == pid && !x.released { c += 1 } }
+    for x in n.listeners { if x.pid == pid { c += 1 } }
+    for x in n.jobs { if x.pid == pid { c += 1 } }
+    c
+}
+
+/// A free local port in the dynamic range, not predictable from outside.
+priv fn Net.free_port(n: Net) -> u64 needs { bloodos.Sys } {
+    while true {
+        let p = 49152 + random() % 16384
+        let taken = false
+        for c in n.conns { if c.lport == p { taken = true } }
+        for l in n.listeners { if l.port == p { taken = true } }
+        for j in n.jobs { if j.sport == p { taken = true } }
+        if !taken { return p }
+    }
+    0
+}
+
+/// "host:port" for a connection or "ping:host".
+priv fn Net.start(mut n: Net, pid: u64, tag: u64, target: str, list: str, ms: u64) needs { bloodos.Sys } {
+    let at = target.find(":") ?? 0
+    let ping = target.starts_with("ping:")
+    let host = if ping { target[5..target.len()].clone() } else { target[0..at].clone() }
+    let port = if ping || at == 0 { 0 } else { std.num.parse_u64(target[at + 1..target.len()]) ?? 0 }
+    // One spelling per destination: "a:080" is not "a:80".
+    if !host_ok(host) || (!ping && (port == 0 || port > 65535 || target != "$host:$port")) {
+        n.reply(pid, tag, E_INVAL, [])
+        return
+    }
+    if !allowed(list, target) {
+        n.reply(pid, tag, E_PERM, [])
+        return
+    }
+    if !n.up {
+        n.reply(pid, tag, E_DOWN, [])
+        return
+    }
+    if n.used_by(pid) >= MAX_PER_PROCESS || n.jobs.len() >= 16 || n.conns.len() >= MAX_CONNS {
+        n.reply(pid, tag, E_LIMIT, [])
+        return
+    }
+    let j = Job { ping, pid, tag, port, deadline: n.now + std.num.clamp(ms, 100, 60_000), started: n.now }
+    if parse_ipv4(host) is .Some(ip) {
+        n.resolved(move j, ip)
+        return
+    }
+    if n.lease.dns == 0 {
+        n.reply(pid, tag, E_NONAME, [])
+        return
+    }
+    j.query = dns_query(random() & 0xffff, host)
+    j.sport = n.free_port()
+    n.jobs.push(j)
+}
+
+priv fn Net.resolved(mut n: Net, move j: Job, ip: u64) needs { bloodos.Sys } {
+    // Broadcast, multicast, loopback and our own address are not destinations.
+    if ip == n.lease.ip || ip >> 28 >= 14 || ip >> 24 == 127 || ip >> 24 == 0 || ip == (n.lease.ip | ~n.lease.mask & 0xffff_ffff) {
+        n.reply(j.pid, j.tag, E_REFUSED, [])
+        return
+    }
+    j.ip = ip
+    if j.ping {
+        j.id = random() & 0xffff
+        j.started = n.now
+        j.next_at = 0
+        j.tries = 0
+        n.jobs.push(j)
+        return
+    }
+    let isn = random().to_u32()
+    n.conns.push(Conn {
+        id: n.next_id, pid: j.pid, tcp: Tcp.connect(isn, n.now), ip, lport: n.free_port(), rport: j.port,
+        want: .Open, tag: j.tag, deadline: j.deadline
+    })
+    n.next_id += 1
+}
+
+priv fn Net.listen(mut n: Net, pid: u64, tag: u64, port: u64, list: str) needs { bloodos.Sys } {
+    if port == 0 || port > 65535 { n.reply(pid, tag, E_INVAL, []); return }
+    if !allowed(list, "listen:$port") { n.reply(pid, tag, E_PERM, []); return }
+    for l in n.listeners {
+        if l.port == port { n.reply(pid, tag, E_LIMIT, []); return }
+    }
+    if n.used_by(pid) >= MAX_PER_PROCESS { n.reply(pid, tag, E_LIMIT, []); return }
+    n.listeners.push(Listener { id: n.next_id, pid, port })
+    n.reply(pid, tag, n.next_id.to_i64(), [])
+    n.next_id += 1
+}
+
+/// Message: operation, connection, argument, tag (u64 each), then data.
+priv fn Net.on_message(mut n: Net, pid: u64, m: [u8]) needs { bloodos.Sys } {
+    if m.len() < 32 { return }
+    let op = bloodos.word(m, 0)
+    let id = bloodos.word(m, 1)
+    let arg = bloodos.word(m, 2)
+    let tag = bloodos.word(m, 3)
+    let data = m[32..m.len()]
+    let .Some(list) = policy(pid) else {
+        n.reply(pid, tag, E_PERM, [])
+        n.forget(pid)
+        return
+    }
+    match op {
+        1 => n.start(pid, tag, std.text.from_utf8_lossy(data), list, arg)
+        5 => {
+            let text = if n.up {
+                "address ${show_ip(n.lease.ip)}  gateway ${show_ip(n.lease.gateway)}  dns ${show_ip(n.lease.dns)}\nframes ${n.sent} out, ${n.received} in  connections ${n.conns.len()}\n"
+            } else { "no address yet\n" }
+            n.reply(pid, tag, 0, std.bytes.of_str(text))
+        }
+        6 => n.listen(pid, tag, arg, list)
+        _ => {
+            for l in 0..n.listeners.len() {
+                if n.listeners[l].id == id && n.listeners[l].pid == pid {
+                    if op == 4 {
+                        n.drop_listener(l)
+                        n.reply(pid, tag, 0, [])
+                    } else if op == 7 && !n.listeners[l].waiting {
+                        n.listeners[l].waiting = true
+                        n.listeners[l].tag = tag
+                        n.listeners[l].deadline = if arg >= 86_400_000 { 0 } else { n.now + arg + 1 }
+                    } else { n.reply(pid, tag, E_INVAL, []) }
+                    return
+                }
+            }
+            for i in 0..n.conns.len() {
+                // Another process's connection looks exactly like one that does not exist.
+                if n.conns[i].id == id && n.conns[i].pid == pid && n.conns[i].listener == 0 && !n.conns[i].released {
+                    n.on_conn_request(i, op, arg, tag, data)
+                    return
+                }
+            }
+            n.reply(pid, tag, E_NOENT, [])
+        }
+    }
+}
+
+priv fn Net.on_conn_request(mut n: Net, i: u64, op: u64, arg: u64, tag: u64, data: [u8]) needs { bloodos.Sys } {
+    let pid = n.conns[i].pid
+    if op == 4 {
+        n.release(i)
+        n.reply(pid, tag, 0, [])
+        return
+    }
+    if n.conns[i].want != .Nothing || (op != 2 && op != 3) {
+        n.reply(pid, tag, E_INVAL, [])
+        return
+    }
+    n.conns[i].tag = tag
+    if op == 2 {
+        n.conns[i].want = .Send
+        n.conns[i].data = data.to_vec()
+        n.conns[i].deadline = n.now + 60_000
+    } else {
+        n.conns[i].want = .Recv
+        n.conns[i].max = DATA_MAX
+        n.conns[i].deadline = if arg >= 86_400_000 { 0 } else { n.now + arg + 1 }
+    }
+}
+
+priv fn Net.release(mut n: Net, i: u64) {
+    n.conns[i].released = true
+    n.conns[i].want = .Nothing
+    n.conns[i].listener = 0
+    n.conns[i].gone_at = n.now + 10_000
+    n.conns[i].tcp.close()
+}
+
+priv fn Net.drop_listener(mut n: Net, l: u64) {
+    let id = n.listeners[l].id
+    for i in 0..n.conns.len() {
+        if n.conns[i].listener == id { n.release(i) }
+    }
+    let _ = n.listeners.remove(l) catch { _ => return }
+}
+
+/// Close everything a process had.
+priv fn Net.forget(mut n: Net, pid: u64) {
+    let l: u64 = 0
+    while l < n.listeners.len() {
+        if n.listeners[l].pid == pid { n.drop_listener(l) } else { l += 1 }
+    }
+    for i in 0..n.conns.len() {
+        if n.conns[i].pid == pid && !n.conns[i].released { n.release(i) }
+    }
+    let j: u64 = 0
+    while j < n.jobs.len() {
+        if n.jobs[j].pid == pid { let _ = n.jobs.remove(j) catch { _ => return } } else { j += 1 }
+    }
+}
+
+// ---- progress ----
+
+priv fn Net.run_conns(mut n: Net) needs { bloodos.Sys } {
+    let i: u64 = 0
+    while i < n.conns.len() {
+        let late = n.conns[i].deadline != 0 && n.now >= n.conns[i].deadline
+        match n.conns[i].want {
+            .Nothing => {}
+            .Open => {
+                if n.conns[i].tcp.state == .Open {
+                    let id = n.conns[i].id.to_i64()
+                    n.answer(i, id, [])
+                } else if n.conns[i].tcp.state == .Closed || late {
+                    n.answer(i, E_REFUSED, [])
+                    n.release(i)
+                    n.conns[i].gone_at = n.now
+                }
+            }
+            .Send => {
+                if n.conns[i].tcp.state == .Closed { n.answer(i, E_RESET, []) } else {
+                    let d: Vec<u8> = n.conns[i].data.clone()
+                    let took = n.conns[i].tcp.send(d)
+                    if took > 0 || d.len() == 0 { n.answer(i, took.to_i64(), []) } else if late { n.answer(i, E_AGAIN, []) }
+                }
+            }
+            .Recv => {
+                let max = n.conns[i].max
+                if n.conns[i].tcp.input.len() > 0 {
+                    let d = n.conns[i].tcp.read(max)
+                    n.answer(i, d.len().to_i64(), d)
+                } else if n.conns[i].tcp.peer_done { n.answer(i, 0, []) }
+                else if n.conns[i].tcp.state == .Closed { n.answer(i, E_RESET, []) }
+                else if late { n.answer(i, E_AGAIN, []) }
+            }
+            .Accept => {}
+        }
+        if n.conns[i].released {
+            // Nobody will read this any more.
+            let _ = n.conns[i].tcp.read(RECV_MAX)
+        }
+        n.send_segments(i)
+        let dead = n.conns[i].tcp.state == .Closed
+        let over = n.conns[i].released && (dead || n.conns[i].tcp.finished() || n.now >= n.conns[i].gone_at)
+        // A connection that failed before anyone accepted it.
+        let lost = n.conns[i].listener != 0 && dead
+        if over || lost {
+            let c = n.conns.remove(i) catch { _ => return }
+            if !c.tcp.finished() {
+                let p = tcp_packet(n.lease.ip, c.ip, c.lport, c.rport, c.tcp.abort())
+                n.send_ip(c.ip, 6, p)
+            }
+        } else { i += 1 }
+    }
+    for l in 0..n.listeners.len() {
+        if n.listeners[l].waiting {
+            let id = n.listeners[l].id
+            let pid = n.listeners[l].pid
+            let tag = n.listeners[l].tag
+            let found = false
+            for c in 0..n.conns.len() {
+                if !found && n.conns[c].listener == id && n.conns[c].tcp.state == .Open {
+                    found = true
+                    n.conns[c].listener = 0
+                    n.listeners[l].waiting = false
+                    let cid = n.conns[c].id.to_i64()
+                    let from = show_ip(n.conns[c].ip)
+                    n.reply(pid, tag, cid, std.bytes.of_str(from))
+                }
+            }
+            if !found && n.listeners[l].deadline != 0 && n.now >= n.listeners[l].deadline {
+                n.listeners[l].waiting = false
+                n.reply(pid, tag, E_AGAIN, [])
+            }
+        }
+    }
+}
+
+priv fn Net.run_jobs(mut n: Net) needs { bloodos.Sys } {
+    let i: u64 = 0
+    while i < n.jobs.len() {
+        if n.now >= n.jobs[i].deadline || (n.now >= n.jobs[i].next_at && n.jobs[i].tries >= 5) {
+            let j = n.jobs.remove(i) catch { _ => return }
+            n.reply(j.pid, j.tag, if j.ip == 0 { E_NONAME } else { E_REFUSED }, [])
+        } else {
+            if n.now >= n.jobs[i].next_at {
+                n.jobs[i].tries += 1
+                n.jobs[i].next_at = n.now + 1000
+                if n.jobs[i].ip == 0 {
+                    let dns = n.lease.dns
+                    let u = udp_packet(n.lease.ip, dns, n.jobs[i].sport, 53, n.jobs[i].query)
+                    n.send_ip(dns, 17, u)
+                } else {
+                    let id = n.jobs[i].id
+                    let ip = n.jobs[i].ip
+                    let e: Vec<u8> = [8, 0, 0, 0, (id >> 8).to_u8(), id.to_u8(), 0, n.jobs[i].tries.to_u8()]
+                    let c = fold(sum16(0, e))
+                    e[2] = (c >> 8).to_u8()
+                    e[3] = c.to_u8()
+                    n.send_ip(ip, 1, e)
+                }
+            }
+            i += 1
+        }
+    }
+}
+
+priv fn Net.tidy(mut n: Net) needs { bloodos.Sys } {
+    let gone: Vec<u64> = []
+    for c in n.conns { if !c.released { gone.push(c.pid) } }
+    for l in n.listeners { gone.push(l.pid) }
+    for j in n.jobs { gone.push(j.pid) }
+    for pid in gone {
+        // Covers both a process that ended and one whose capability was revoked.
+        if policy(pid).is_none() { n.forget(pid) }
+    }
+    let now = n.now
+    let held: Vec<Held> = []
+    for h in move std.mem.take(mut n.held) { if h.until > now { held.push(h) } }
+    n.held = move held
+}
+
+priv fn Net.run_letters(mut n: Net) needs { bloodos.Sys } {
+    let keep: Vec<Letter> = []
+    for l in move std.mem.take(mut n.letters) {
+        if bloodos.Sys.send(l.pid, l.data) == E_AGAIN && n.now < l.until { keep.push(l) }
+    }
+    n.letters = move keep
+}
+
+/// Milliseconds until something is due.
+priv fn Net.idle(n: Net) -> u64 {
+    let at = sooner(n.dhcp_at, n.now + 1000)
+    for c in n.conns {
+        at = sooner(at, c.tcp.wake())
+        if c.want != .Nothing { at = sooner(at, c.deadline) }
+        if c.released { at = sooner(at, c.gone_at) }
+    }
+    for j in n.jobs { at = sooner(at, sooner(j.next_at, j.deadline)) }
+    for l in n.listeners { if l.waiting { at = sooner(at, l.deadline) } }
+    if n.letters.len() > 0 { at = sooner(at, n.now + 20) }
+    if at > n.now { at - n.now } else { 0 }
+}
+
+pub fn main() {
+    provide { bloodos.Sys } {
+        let mac = bloodos.Sys.mac()
+        if mac < 0 { bloodos.Sys.exit(1) }
+        let n = Net { mac: mac.to_u64(), xid: random() & 0xffff_ffff }
+        let buf: Vec<u8> = Vec.filled<u8>(4096, 0)
+        let tidy_at: u64 = 0
+        while true {
+            n.now = bloodos.Sys.clock() + 1
+            if n.now >= n.dhcp_at { n.dhcp() }
+            n.run_letters()
+            n.run_jobs()
+            n.run_conns()
+            if n.now >= tidy_at {
+                n.tidy()
+                tidy_at = n.now + 1000
+            }
+            let ev = bloodos.Sys.event(n.idle())
+            n.now = bloodos.Sys.clock() + 1
+            if ev < 0 { bloodos.Sys.exit(2) }
+            if ev.to_u64() & 2 != 0 {
+                // A bounded batch, so a flood of frames cannot starve requests.
+                for _ in 0..32u64 {
+                    let got = bloodos.Sys.frame_recv(mut buf)
+                    if got <= 0 { break }
+                    n.on_frame(buf.view_of()[0..got.to_u64()])
+                }
+            }
+            if ev.to_u64() & 1 != 0 {
+                let got = bloodos.Sys.recv(mut buf, 0, 0)
+                if got >= 8 {
+                    let len = got.to_u64()
+                    n.on_message(bloodos.word(buf, 0), buf.view_of()[8..len])
+                }
+            }
+        }
+    }
+}

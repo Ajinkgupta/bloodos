@@ -8,10 +8,11 @@ pub fn main() {
         puts("\nHello from BloodOS\n[kernel] version ")
         puts(VERSION)
         puts(" x86_64\n")
-        let k = Kernel { procs: [Proc {}; 32], files: [File {}; 64], rx: [0; 256] }
+        let k = Kernel { procs: [Proc {}; 32], files: [File {}; 128], services: [0; 4], rx: [0; 256] }
         k.boot_memory()
         k.boot_timer()
         k.boot_modules()
+        k.boot_devices()
         if cmdline_is("test-panic") {
             puts("[kernel] deliberate page fault\n")
             let _ = Hal.break_test(0xdead000)
@@ -149,7 +150,7 @@ priv fn Kernel.boot_modules(mut k: Kernel) needs { Hal, std.Unsafe } {
         while n < TEXT_MAX && load8(name + n) != 0 { n += 1 }
         let path = text_at(name, n)
         if path_ok(path) && k.file_find(path) == MAX_FILES {
-            let f = k.file_add(path)
+            let f = k.file_add(path, true)
             if f < MAX_FILES {
                 k.files[f].ro = true
                 k.files[f].base = load64(m + 8)
@@ -162,9 +163,32 @@ priv fn Kernel.boot_modules(mut k: Kernel) needs { Hal, std.Unsafe } {
     puts(" boot files\n")
 }
 
+priv fn Kernel.boot_devices(mut k: Kernel) needs { Hal, std.Unsafe } {
+    k.zero_page = k.page()
+    k.boot_time = rtc_seconds()
+    k.disk_init()
+    k.fs_attach()
+    k.nic_init()
+    if k.nic.ok {
+        puts("[net] VirtIO card, IRQ ")
+        put_u64(k.nic.irq)
+        puts("\n")
+        // Without a usable line the card is still polled at every timer tick.
+        if k.nic.irq > 2 && k.nic.irq < 16 {
+            let master = Hal.inb(0x21)
+            if k.nic.irq < 8 {
+                Hal.outb(0x21, master & ~(1u8 << k.nic.irq.to_u8()))
+            } else {
+                Hal.outb(0x21, master & ~4u8)
+                Hal.outb(0xa1, Hal.inb(0xa1) & ~(1u8 << (k.nic.irq - 8).to_u8()))
+            }
+        }
+    }
+}
+
 priv fn Kernel.boot_init(mut k: Kernel) needs { Hal, std.Unsafe } {
     let s = Spec {
-        caps: CAP_ALL, pages: k.pmm.free, procs: MAX_PROCS - 1, storage: k.pmm.free,
+        caps: CAP_ALL, pages: k.pmm.free, procs: MAX_PROCS - 1, storage: k.pmm.free, net: Text.of("*"),
         path: Text.of("/system/bin/init"), name: Text.of("init")
     }
     if k.spawn(MAX_PROCS, s) != 1 { stop("cannot start /system/bin/init") }
@@ -185,17 +209,28 @@ priv fn Kernel.irqs(mut k: Kernel, mask: u64) needs { Hal } {
             n += 1
         }
     }
-    if mask & 0x11 != 0 { Hal.outb(0x20, 0x20) }
-    // Two lines noted in one mask were both in service: acknowledge the second as well.
-    if mask & 0x11 == 0x11 { Hal.outb(0x20, 0x20) }
+    // The card holds its line until its status is read, so do that before acknowledging.
+    if k.nic.ok && k.nic.irq < 16 && (mask >> k.nic.irq) & 1 == 1 { let _ = Hal.inb((k.nic.port + V_ISR).to_u16()) }
+    // One acknowledgement per line that was in service. Line 7 is only ever a spurious one.
+    for line in 0..16u64 {
+        if (mask >> line) & 1 == 1 && line != 7 {
+            if line >= 8 { Hal.outb(0xa0, 0x20) }
+            Hal.outb(0x20, 0x20)
+        }
+    }
 }
 
 /// Whether a blocked process should run its system call again.
-priv fn Kernel.can_wake(k: Kernel, i: u64) -> bool {
+priv fn Kernel.can_wake(k: Kernel, i: u64) -> bool needs { Hal, std.Unsafe } {
+    let st = k.procs[i].state
+    if st == READY || st == FREE || st == ZOMBIE { return false }
+    if k.procs[i].deadline != 0 && k.ticks >= k.procs[i].deadline { return true }
     match k.procs[i].state {
         2 => k.rx_head != k.rx_tail
         4 => k.ticks >= k.procs[i].wake
-        5 => k.procs[i].mail_count > 0
+        // Only the sender it waits for may wake it, or it would spin on other mail.
+        5 => k.mail_find(i, load64(k.procs[i].frame + F_RDX * 8)) < MAIL_SLOTS || k.sender_gone(i)
+        7 => k.mail_find(i, 0) < MAIL_SLOTS || (k.procs[i].caps & CAP_NET_RAW != 0 && k.nic.rx.done())
         3 => {
             for j in 0..MAX_PROCS {
                 if k.procs[j].state == ZOMBIE && k.procs[j].parent == k.procs[i].pid { return true }
@@ -204,6 +239,14 @@ priv fn Kernel.can_wake(k: Kernel, i: u64) -> bool {
         }
         _ => false
     }
+}
+
+/// Whether process `i`, blocked in recv, names a sender that no longer exists.
+priv fn Kernel.sender_gone(k: Kernel, i: u64) -> bool needs { std.Unsafe } {
+    let from = load64(k.procs[i].frame + F_RDX * 8)
+    if from == 0 { return false }
+    let j = k.find(from)
+    j >= MAX_PROCS || k.procs[j].state == ZOMBIE
 }
 
 /// CPU share: a process that has used its part of the current window waits for the next one.
@@ -236,6 +279,10 @@ priv fn Kernel.pick(mut k: Kernel) -> u64 needs { Hal, std.Unsafe } {
 /// The kernel's only loop: choose a process, run it until it traps, handle the event.
 priv fn Kernel.run(mut k: Kernel) needs { Hal, std.Unsafe } {
     while k.procs[0].state != ZOMBIE {
+        if k.ticks >= k.sync_at {
+            k.fs_sync()
+            k.sync_at = k.ticks + HZ
+        }
         let i = k.pick()
         if i == MAX_PROCS {
             k.irqs(Hal.idle())

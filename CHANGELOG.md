@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.0
+
+- Files are kept on a VirtIO disk, with saves that survive a power cut.
+- Networking: VirtIO driver, DHCP, DNS, ping and TCP in a userspace service, closed by default with a
+  per-process allowlist that children can only narrow.
+- `net` (status, ping, get, serve), `cp`, `mv`, `sync`, `date`; agents get `permissions.network`.
+- System call ABI 2: timed and filtered receive, events, random, time, rename. Programs need rebuilding.
+
 ## 0.0.2
 
 - `bloodctl`: create, start, stop, inspect and list agents, with strict configuration files.

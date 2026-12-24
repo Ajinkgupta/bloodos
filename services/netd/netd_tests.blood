@@ -1,0 +1,159 @@
+namespace netd
+
+/// Two connections over a link that drops and reorders. Returns (what b got, what a got).
+priv fn exchange(seed: u64, loss: u64, up: Vec<u8>, down: Vec<u8>) -> (Vec<u8>, Vec<u8>, bool) {
+    let x = seed * 7919 + 1
+    let now: u64 = 1
+    let a = Tcp.connect(0xffff_ff00, now)
+    // Empty until the SYN arrives.
+    let b: Vec<Tcp> = []
+    let wire: Vec<(u64, bool, Segment)> = []
+    let sent_up: u64 = 0
+    let sent_down: u64 = 0
+    let got_b: Vec<u8> = []
+    let got_a: Vec<u8> = []
+    let steps: u64 = 0
+    while steps < 60_000 && !(a.finished() && b.len() == 1 && b[0].finished()) {
+        steps += 1
+        now += 5
+        // Application side: write what fits, read in uneven amounts, close when done.
+        sent_up += a.send(up.view_of()[sent_up..up.len()])
+        if sent_up == up.len() { a.close() }
+        for v in a.read(steps % 900) { got_a.push(v) }
+        let out: Vec<(bool, Segment)> = []
+        for s in move a.poll(now) { out.push((true, s)) }
+        if b.len() == 1 {
+            sent_down += b[0].send(down.view_of()[sent_down..down.len()])
+            if sent_down == down.len() { b[0].close() }
+            for v in b[0].read(steps * 7 % 1500) { got_b.push(v) }
+            for s in move b[0].poll(now) { out.push((false, s)) }
+        }
+        for o in move out {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407)
+            if (x >> 33) % 100 >= loss { wire.push((now + 1 + (x >> 40) % 12, o.0, o.1)) }
+        }
+        let later: Vec<(u64, bool, Segment)> = []
+        for w in move wire {
+            if w.0 > now { later.push(w) } else if w.1 {
+                if b.len() == 1 { b[0].on_segment(w.2, now) } else if w.2.flags & SYN != 0 { b.push(Tcp.accept(77, w.2, now)) }
+            } else { a.on_segment(w.2, now) }
+        }
+        wire = move later
+    }
+    for v in a.read(RECV_MAX) { got_a.push(v) }
+    let ok = !a.reset && a.finished()
+    if b.len() == 1 {
+        for v in b[0].read(RECV_MAX) { got_b.push(v) }
+        ok = ok && !b[0].reset
+    }
+    (got_b, got_a, ok)
+}
+
+priv fn pattern(n: u64, k: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for i in 0..n { v.push(((i * k) ^ (i >> 7)).to_u8()) }
+    v
+}
+
+test "a clean link delivers both directions" {
+    let r = exchange(1, 0, pattern(20_000, 3), pattern(9_000, 5))
+    assert r.2
+    assert r.0 == pattern(20_000, 3) && r.1 == pattern(9_000, 5)
+}
+
+test "loss and reordering never corrupt the stream" (seed: u64) {
+    let r = exchange(seed, 5 + seed % 3 * 7, pattern(12_000, 3), pattern(5_000, 5))
+    assert r.2
+    assert r.0 == pattern(12_000, 3) && r.1 == pattern(5_000, 5)
+}
+
+test "an empty exchange closes cleanly" {
+    let r = exchange(3, 0, [], [])
+    assert r.2 && r.0.len() == 0 && r.1.len() == 0
+}
+
+test "a reset ends the connection, a guessed one does not" {
+    let t = Tcp.connect(100, 1)
+    let _ = t.poll(1)
+    t.on_segment(Segment { seq: 500, ack: 101, flags: SYN | ACK, window: 1000, data: [] }, 2)
+    assert t.state == .Open
+    t.on_segment(Segment { seq: 999, ack: 101, flags: RST, data: [] }, 3)
+    assert t.state == .Open
+    t.on_segment(Segment { seq: 501, ack: 101, flags: RST, data: [] }, 4)
+    assert t.state == .Closed && t.reset
+}
+
+test "nobody answering is an error in the end" {
+    let t = Tcp.connect(1, 1)
+    let now: u64 = 1
+    while t.state != .Closed && now < 200_000 {
+        let _ = t.poll(now)
+        now += 100
+    }
+    assert t.reset && now < 60_000
+}
+
+test "packets survive a round trip and damage is noticed" (seed: u64) {
+    let body: Vec<u8> = pattern(seed * 13 + 1, 7)
+    let s = Segment { seq: 0xffff_fff0, ack: 7, flags: SYN | ACK, window: 1234, mss: 1460, data: body.clone() }
+    let ip = ip_packet(0x0a00_0202, 0x0a00_020f, 6, 5, tcp_packet(0x0a00_0202, 0x0a00_020f, 80, 40000, s))
+    let .Some(h) = parse_ip(ip) else { assert false; return }
+    let .Some(p) = parse_tcp(h.src, h.dst, ip.view_of()[h.from..h.to]) else { assert false; return }
+    assert p.sport == 80 && p.dport == 40000 && p.seg.seq == 0xffff_fff0 && p.seg.mss == 1460 && p.seg.data == body
+    let at = (seed * 31 + 3) % ip.len()
+    ip[at] = ip[at] ^ 0x10
+    let caught = match parse_ip(ip) {
+        .None => true
+        .Some(g) => parse_tcp(g.src, g.dst, ip.view_of()[g.from..g.to]).is_none()
+    }
+    assert caught
+}
+
+test "random bytes never crash a parser" (seed: u64, mut t: std.Tape) {
+    let b: Vec<u8> = []
+    for _ in 0..t.pick(400) { b.push(t.pick(256).to_u8()) }
+    // Steer some inputs past the first checks.
+    if b.len() > 240 && seed % 2 == 0 {
+        b[0] = 2
+        b[236] = 0x63
+        b[237] = 0x82
+        b[238] = 0x53
+        b[239] = 0x63
+    }
+    let _ = parse_ip(b)
+    let _ = parse_arp(b)
+    let _ = parse_udp(1, 2, b)
+    let _ = parse_tcp(1, 2, b)
+    if b.len() > 40 {
+        let _ = parse_dhcp(be32(b, 4), mac_at(b, 28), b)
+        let q = dns_query(be16(b, 0), "example.com")
+        let r = q.clone()
+        r[2] = 0x81
+        r[7] = b[7]
+        for v in b { r.push(v) }
+        let _ = parse_dns(q, r)
+    }
+    assert true
+}
+
+test "DNS answers follow aliases and must match the question" {
+    let q = dns_query(0x1234, "www.example.com")
+    let r = q.clone()
+    r[2] = 0x81
+    r[3] = 0x80
+    r[7] = 2
+    for v in [0xc0u8, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xc0, 16, 0xc0, 16, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 93, 184, 216, 34] { r.push(v) }
+    assert parse_dns(q, r) == .Some(0x5db8_d822)
+    assert parse_dns(dns_query(0x1235, "www.example.com"), r).is_none()
+    assert parse_dns(dns_query(0x1234, "www.example.org"), r).is_none()
+    r[3] = 0x83
+    assert parse_dns(q, r) == .Some(0)
+}
+
+test "host names and addresses" {
+    for good in ["a", "example.com", "10.0.2.2", "x-1.y"] { assert host_ok(good) }
+    for bad in ["", ".", "a..b", "a.", "A.com", "a b", "a/b", "a:1"] { assert !host_ok(bad) }
+    assert parse_ipv4("10.0.2.2") == .Some(0x0a00_0202)
+    for bad in ["10.0.2", "10.0.2.256", "1.2.3.4.5", "a.b.c.d", "1..2.3"] { assert parse_ipv4(bad).is_none() }
+    assert allowed("a.com:80,b.com:443", "b.com:443") && !allowed("a.com:80", "a.com:8") && !allowed("", "a:1") && allowed("*", "a:1")
+}

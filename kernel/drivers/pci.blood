@@ -1,0 +1,38 @@
+namespace kernel
+
+/// Read a 32-bit PCI configuration register through ports 0xCF8/0xCFC.
+pub fn pci_read(bus: u64, dev: u64, func: u64, reg: u64) -> u64 needs { Hal } {
+    Hal.outl(0xcf8, (0x8000_0000 | bus << 16 | dev << 11 | func << 8 | (reg & 0xfc)).to_u32())
+    Hal.inl(0xcfc).to_u64()
+}
+
+priv fn pci_write(bus: u64, dev: u64, func: u64, reg: u64, v: u64) needs { Hal } {
+    Hal.outl(0xcf8, (0x8000_0000 | bus << 16 | dev << 11 | func << 8 | (reg & 0xfc)).to_u32())
+    Hal.outl(0xcfc, v.to_u32())
+}
+
+@derive(Copy)
+pub struct PciDevice {
+    pub port: u64 = 0
+    pub irq: u64 = 255
+}
+
+/// First function with this vendor and device id whose BAR 0 is an I/O port range. port 0: none.
+/// Enables port access and bus mastering on it.
+pub fn pci_find(vendor: u64, device: u64) -> PciDevice needs { Hal } {
+    for bus in 0..256u64 {
+        for dev in 0..32u64 {
+            if pci_read(bus, dev, 0, 0) & 0xffff != 0xffff {
+                let funcs: u64 = if (pci_read(bus, dev, 0, 12) >> 23) & 1 == 1 { 8 } else { 1 }
+                for f in 0..funcs {
+                    let bar = pci_read(bus, dev, f, 16)
+                    if pci_read(bus, dev, f, 0) == vendor | device << 16 && bar & 1 == 1 {
+                        pci_write(bus, dev, f, 4, pci_read(bus, dev, f, 4) & 0xffff | 5)
+                        return PciDevice { port: bar & 0xfffc, irq: pci_read(bus, dev, f, 60) & 255 }
+                    }
+                }
+            }
+        }
+    }
+    PciDevice {}
+}

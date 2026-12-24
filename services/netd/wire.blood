@@ -1,0 +1,332 @@
+namespace netd
+
+// Packet formats. Everything read here comes from the network, so every length is checked
+// before use, and a packet that does not parse is dropped by returning `.None`.
+
+pub const BROADCAST: u64 = 0xffff_ffff_ffff
+
+pub fn be16(b: [u8], at: u64) -> u64 { b[at].to_u64() << 8 | b[at + 1].to_u64() }
+pub fn be32(b: [u8], at: u64) -> u64 { be16(b, at) << 16 | be16(b, at + 2) }
+
+priv fn put16(mut b: Vec<u8>, v: u64) {
+    b.push((v >> 8).to_u8())
+    b.push(v.to_u8())
+}
+priv fn put32(mut b: Vec<u8>, v: u64) {
+    put16(mut b, v >> 16)
+    put16(mut b, v)
+}
+/// A MAC address as the kernel reports it: first byte lowest.
+priv fn put_mac(mut b: Vec<u8>, mac: u64) {
+    for i in 0..6u64 { b.push((mac >> (i * 8)).to_u8()) }
+}
+priv fn mac_at(b: [u8], at: u64) -> u64 {
+    let m: u64 = 0
+    for i in 0..6u64 { m |= b[at + i].to_u64() << (i * 8) }
+    m
+}
+priv fn append(mut b: Vec<u8>, d: [u8]) {
+    for i in 0..d.len() { b.push(d[i]) }
+}
+
+pub fn sum16(start: u64, b: [u8]) -> u64 {
+    let s = start
+    let i: u64 = 0
+    while i + 1 < b.len() {
+        s += be16(b, i)
+        i += 2
+    }
+    if i < b.len() { s += b[i].to_u64() << 8 }
+    s
+}
+pub fn fold(s: u64) -> u64 {
+    let v = s
+    while v > 0xffff { v = (v & 0xffff) + (v >> 16) }
+    ~v & 0xffff
+}
+
+pub fn ethernet(dst: u64, src: u64, kind: u64, body: [u8]) -> Vec<u8> {
+    let f: Vec<u8> = Vec.with_capacity(14 + body.len())
+    put_mac(mut f, dst)
+    put_mac(mut f, src)
+    put16(mut f, kind)
+    append(mut f, body)
+    f
+}
+
+pub struct Arp { pub reply: bool, pub mac: u64, pub ip: u64, pub target: u64 }
+
+pub fn arp_packet(reply: bool, mac: u64, ip: u64, to_mac: u64, to_ip: u64) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put16(mut p, 1)
+    put16(mut p, 0x0800)
+    put16(mut p, 0x0604)
+    put16(mut p, if reply { 2 } else { 1 })
+    put_mac(mut p, mac)
+    put32(mut p, ip)
+    put_mac(mut p, to_mac)
+    put32(mut p, to_ip)
+    p
+}
+
+pub fn parse_arp(b: [u8]) -> Option<Arp> {
+    if b.len() < 28 || be32(b, 0) != 0x0001_0800 || be16(b, 4) != 0x0604 { return .None }
+    let op = be16(b, 6)
+    if op != 1 && op != 2 { return .None }
+    .Some(Arp { reply: op == 2, mac: mac_at(b, 8), ip: be32(b, 14), target: be32(b, 24) })
+}
+
+pub struct Ip { pub src: u64, pub dst: u64, pub proto: u64, pub from: u64, pub to: u64 }
+
+pub fn ip_packet(src: u64, dst: u64, proto: u64, id: u64, body: [u8]) -> Vec<u8> {
+    let h: Vec<u8> = []
+    put16(mut h, 0x4500)
+    put16(mut h, 20 + body.len())
+    put16(mut h, id & 0xffff)
+    put16(mut h, 0x4000)
+    put16(mut h, 64 << 8 | proto)
+    put16(mut h, 0)
+    put32(mut h, src)
+    put32(mut h, dst)
+    let c = fold(sum16(0, h))
+    h[10] = (c >> 8).to_u8()
+    h[11] = c.to_u8()
+    append(mut h, body)
+    h
+}
+
+/// The body is b[from..to]. Fragments are not supported and dropped.
+pub fn parse_ip(b: [u8]) -> Option<Ip> {
+    if b.len() < 20 || b[0] >> 4 != 4 { return .None }
+    let head = (b[0] & 15).to_u64() * 4
+    let total = be16(b, 2)
+    if head < 20 || total < head || total > b.len() || be16(b, 6) & 0x3fff != 0 { return .None }
+    if fold(sum16(0, b[0..head])) != 0 { return .None }
+    .Some(Ip { src: be32(b, 12), dst: be32(b, 16), proto: b[9].to_u64(), from: head, to: total })
+}
+
+priv fn pseudo(src: u64, dst: u64, proto: u64, len: u64) -> u64 {
+    (src >> 16) + (src & 0xffff) + (dst >> 16) + (dst & 0xffff) + proto + len
+}
+
+pub fn udp_packet(src: u64, dst: u64, sport: u64, dport: u64, body: [u8]) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put16(mut p, sport)
+    put16(mut p, dport)
+    put16(mut p, 8 + body.len())
+    put16(mut p, 0)
+    append(mut p, body)
+    let c = fold(sum16(pseudo(src, dst, 17, p.len()), p))
+    if c == 0 { c = 0xffff }
+    p[6] = (c >> 8).to_u8()
+    p[7] = c.to_u8()
+    p
+}
+
+pub struct Udp { pub sport: u64, pub dport: u64, pub to: u64 }
+
+/// The body is b[8..to].
+pub fn parse_udp(src: u64, dst: u64, b: [u8]) -> Option<Udp> {
+    if b.len() < 8 { return .None }
+    let len = be16(b, 4)
+    if len < 8 || len > b.len() { return .None }
+    if be16(b, 6) != 0 && fold(sum16(pseudo(src, dst, 17, len), b[0..len])) != 0 { return .None }
+    .Some(Udp { sport: be16(b, 0), dport: be16(b, 2), to: len })
+}
+
+pub fn tcp_packet(src: u64, dst: u64, sport: u64, dport: u64, s: Segment) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put16(mut p, sport)
+    put16(mut p, dport)
+    put32(mut p, s.seq.to_u64())
+    put32(mut p, s.ack.to_u64())
+    put16(mut p, if s.mss != 0 { 6 << 12 } else { 5 << 12 } | s.flags)
+    put16(mut p, std.num.min(s.window, 65535))
+    put32(mut p, 0)
+    if s.mss != 0 { put32(mut p, 0x0204_0000 | s.mss) }
+    append(mut p, s.data)
+    let c = fold(sum16(pseudo(src, dst, 6, p.len()), p))
+    p[16] = (c >> 8).to_u8()
+    p[17] = c.to_u8()
+    p
+}
+
+pub struct TcpPacket { pub sport: u64, pub dport: u64, pub seg: Segment }
+
+pub fn parse_tcp(src: u64, dst: u64, b: [u8]) -> Option<TcpPacket> {
+    if b.len() < 20 { return .None }
+    let head = (b[12] >> 4).to_u64() * 4
+    if head < 20 || head > b.len() { return .None }
+    if fold(sum16(pseudo(src, dst, 6, b.len()), b)) != 0 { return .None }
+    let mss: u64 = 0
+    let i: u64 = 20
+    while i < head && b[i] != 0 {
+        if b[i] == 1 { i += 1 } else {
+            if i + 1 >= head { return .None }
+            let n = b[i + 1].to_u64()
+            if n < 2 || i + n > head { return .None }
+            if b[i] == 2 && n == 4 { mss = be16(b, i + 2) }
+            i += n
+        }
+    }
+    .Some(TcpPacket {
+        sport: be16(b, 0), dport: be16(b, 2),
+        seg: Segment {
+            seq: be32(b, 4).to_u32(), ack: be32(b, 8).to_u32(), flags: b[13].to_u64() & 31, window: be16(b, 14),
+            mss, data: b[head..b.len()].to_vec()
+        }
+    })
+}
+
+/// 1 to 253 bytes of letters, digits, `-` and dot-separated labels of at most 63.
+pub fn host_ok(h: str) -> bool {
+    if h.len() == 0 || h.len() > 253 { return false }
+    let label: u64 = 0
+    for i in 0..h.len() {
+        let c = h.byte(i)
+        if c == '.' {
+            if label == 0 { return false }
+            label = 0
+        } else {
+            if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-') { return false }
+            label += 1
+            if label > 63 { return false }
+        }
+    }
+    label > 0
+}
+
+/// Dotted IPv4 address, or `.None`.
+pub fn parse_ipv4(s: str) -> Option<u64> {
+    let ip: u64 = 0
+    let n: u64 = 0
+    for part in s.split(".") {
+        if part.len() == 0 || part.len() > 3 { return .None }
+        let v = std.num.parse_u64(part) ?? 256
+        if v > 255 { return .None }
+        ip = (ip << 8 | v) & 0xffff_ffff
+        n += 1
+    }
+    if n == 4 { .Some(ip) } else { .None }
+}
+
+pub fn show_ip(ip: u64) -> str { "${(ip >> 24) & 255}.${(ip >> 16) & 255}.${(ip >> 8) & 255}.${ip & 255}" }
+
+pub fn dns_query(id: u64, host: str) -> Vec<u8> {
+    let q: Vec<u8> = []
+    put16(mut q, id)
+    put16(mut q, 0x0100)
+    put16(mut q, 1)
+    put32(mut q, 0)
+    put16(mut q, 0)
+    for label in host.split(".") {
+        q.push(label.len().to_u8())
+        for i in 0..label.len() { q.push(label.byte(i)) }
+    }
+    q.push(0)
+    put16(mut q, 1)
+    put16(mut q, 1)
+    q
+}
+
+/// Position after a domain name, or 0 when it runs off the end.
+priv fn skip_name(b: [u8], from: u64) -> u64 {
+    let i = from
+    while i < b.len() {
+        let n = b[i].to_u64()
+        if n == 0 { return i + 1 }
+        if n >= 192 { return if i + 2 <= b.len() { i + 2 } else { 0 } }
+        i += n + 1
+    }
+    0
+}
+
+/// First address in the answer to exactly this query. `.Some(0)`: the name does not exist.
+pub fn parse_dns(query: [u8], b: [u8]) -> Option<u64> {
+    let q = query.len()
+    if b.len() < q || be16(b, 0) != be16(query, 0) || b[2] & 0x80 == 0 || be16(b, 4) != 1 { return .None }
+    for i in 12..q {
+        if b[i] != query[i] { return .None }
+    }
+    if b[3] & 15 == 3 { return .Some(0) }
+    if b[3] & 15 != 0 { return .None }
+    let at = q
+    for _ in 0..be16(b, 6) {
+        at = skip_name(b, at)
+        if at == 0 || at + 10 > b.len() { return .None }
+        let n = be16(b, at + 8)
+        if at + 10 + n > b.len() { return .None }
+        if be16(b, at) == 1 && be16(b, at + 2) == 1 && n == 4 { return .Some(be32(b, at + 10)) }
+        at += 10 + n
+    }
+    .Some(0)
+}
+
+/// DHCP discover (server 0) or request.
+pub fn dhcp_message(xid: u64, mac: u64, wanted: u64, server: u64) -> Vec<u8> {
+    let p: Vec<u8> = []
+    put32(mut p, 0x0101_0600)
+    put32(mut p, xid)
+    put32(mut p, 0x8000)
+    for _ in 0..4u64 { put32(mut p, 0) }
+    put_mac(mut p, mac)
+    while p.len() < 236 { p.push(0) }
+    put32(mut p, 0x6382_5363)
+    append(mut p, [53, 1, if server == 0 { 1 } else { 3 }])
+    if server != 0 {
+        append(mut p, [50, 4])
+        put32(mut p, wanted)
+        append(mut p, [54, 4])
+        put32(mut p, server)
+    }
+    append(mut p, [55, 3, 1, 3, 6, 255])
+    while p.len() < 300 { p.push(0) }
+    p
+}
+
+pub struct Lease {
+    /// 2 offer, 5 acknowledgement, 6 refusal
+    pub kind: u64 = 0
+    pub ip: u64 = 0
+    pub mask: u64 = 0xffff_ff00
+    pub gateway: u64 = 0
+    pub dns: u64 = 0
+    pub server: u64 = 0
+    pub seconds: u64 = 3600
+}
+
+pub fn parse_dhcp(xid: u64, mac: u64, b: [u8]) -> Option<Lease> {
+    if b.len() < 240 || b[0] != 2 || be32(b, 4) != xid || mac_at(b, 28) != mac || be32(b, 236) != 0x6382_5363 { return .None }
+    let l = Lease { ip: be32(b, 16) }
+    let i: u64 = 240
+    while i < b.len() && b[i] != 255 {
+        if b[i] == 0 { i += 1 } else {
+            if i + 2 > b.len() { return .None }
+            let n = b[i + 1].to_u64()
+            let v = i + 2
+            if v + n > b.len() { return .None }
+            if b[i] == 53 && n == 1 { l.kind = b[v].to_u64() }
+            if n >= 4 {
+                match b[i] {
+                    1 => l.mask = be32(b, v)
+                    3 => l.gateway = be32(b, v)
+                    6 => l.dns = be32(b, v)
+                    51 => l.seconds = be32(b, v)
+                    54 => l.server = be32(b, v)
+                    _ => {}
+                }
+            }
+            i = v + n
+        }
+    }
+    .Some(l)
+}
+
+/// Whether an allowlist ("host:port,host:port" or "*") contains `item`.
+pub fn allowed(list: str, item: str) -> bool {
+    if list == "*" { return true }
+    for e in list.split(",") {
+        if e == item { return true }
+    }
+    false
+}

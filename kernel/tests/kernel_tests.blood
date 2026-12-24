@@ -123,3 +123,35 @@ test "giving away CPU budget keeps limits and unlimited apart" {
     assert budget_after(500, 200) == 300
     assert budget_after(200, 200) == 1
 }
+
+test "messages follow the service rules" {
+    assert may_send(0, CAP_IPC, 0, CAP_IPC) && !may_send(0, CAP_IPC, 0, 0) && !may_send(0, 0, 0, CAP_IPC)
+    assert may_send(0, CAP_NET, SERVICE_NET, 0) && !may_send(0, CAP_IPC, SERVICE_NET, CAP_IPC)
+    assert may_send(SERVICE_NET, 0, 0, 0)
+}
+
+test "a child's network list is part of its parent's" {
+    let list = Text.of("a.com:80,b.com:443")
+    for good in ["", "a.com:80", "b.com:443", "b.com:443,a.com:80"] { assert net_subset(Text.of(good), list) }
+    for bad in ["*", "a.com:8", "a.com:801", "c.com:80", "a.com:80,", ",", "a.com:80,x", ".com:80"] { assert !net_subset(Text.of(bad), list) }
+    assert net_subset(Text.of("x:1"), Text.of("*")) && !net_subset(Text.of("x:1"), Text {})
+}
+
+test "calendar dates become seconds" {
+    assert epoch(1970, 1, 1, 0, 0, 0) == 0
+    assert epoch(2000, 2, 29, 12, 0, 0) == 951825600
+    assert epoch(2026, 12, 24, 0, 0, 0) == 1798070400
+}
+
+test "a checksum notices any flipped bit" (seed: u64) {
+    provide { std.Unsafe, TestMem, Hal } {
+        let p = TestMem.alloc(4096)
+        Hal.zero(p, 4096)
+        let clean = checksum(1, p, 4096)
+        let bit = (seed * 4241 + 7) % 32768
+        store8(p + bit / 8, 1u8 << (bit % 8).to_u8())
+        assert checksum(1, p, 4096) != clean
+        assert checksum(2, p, 4096) != checksum(1, p, 4096)
+        TestMem.free(p)
+    }
+}

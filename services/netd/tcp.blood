@@ -1,0 +1,266 @@
+namespace netd
+
+// TCP as a pure state machine: segments and the time go in, segments come out. No system calls,
+// so the tests run two of these against each other over a link that loses and reorders packets.
+//
+// Kept simple on purpose: only in-order data is accepted, loss is repaired by resending from the
+// first unacknowledged byte, and the congestion window grows by one segment per acknowledgement.
+
+pub const FIN: u64 = 1
+pub const SYN: u64 = 2
+pub const RST: u64 = 4
+pub const PSH: u64 = 8
+pub const ACK: u64 = 16
+
+pub const RECV_MAX: u64 = 65535
+pub const SEND_MAX: u64 = 65536
+priv const RTO_FIRST: u64 = 300
+priv const RTO_MAX: u64 = 5000
+priv const TRIES: u64 = 9
+
+@derive(Copy, Eq)
+pub enum State { SynSent, SynReceived, Open, Closed }
+
+pub struct Segment {
+    pub seq: u32 = 0
+    pub ack: u32 = 0
+    pub flags: u64 = 0
+    pub window: u64 = 0
+    /// Maximum segment size option, 0 when absent.
+    pub mss: u64 = 0
+    pub data: Vec<u8>
+}
+
+pub struct Tcp {
+    pub state: State
+    /// First unacknowledged sequence number; the next to send; the highest ever sent.
+    una: u32
+    next: u32
+    top: u32
+    /// Bytes from `una` on (after the SYN is acknowledged).
+    out: Vec<u8>
+    peer_window: u64 = 0
+    cwnd: u64 = 0
+    mss: u64 = 536
+    want: u32 = 0
+    /// Received, in order, not yet read.
+    pub input: Vec<u8>
+    announced: u64 = 0
+    timer: u64 = 0
+    rto: u64 = 300
+    tries: u64 = 0
+    dups: u64 = 0
+    /// We have nothing more to send; the peer has nothing more to send.
+    closing: bool = false
+    pub peer_done: bool = false
+    pub fin_acked: bool = false
+    need_ack: bool = false
+    pub reset: bool = false
+}
+
+/// a - b on the sequence circle.
+priv fn dist(a: u32, b: u32) -> i32 { a.wrapping_sub(b).to_i32() }
+priv fn plus(a: u32, n: u64) -> u32 { a.wrapping_add(n.to_u32()) }
+
+pub fn Tcp.connect(isn: u32, now: u64) -> Tcp {
+    Tcp { state: .SynSent, una: isn, next: isn, top: isn, out: [], input: [], timer: now }
+}
+
+/// Answer a SYN.
+pub fn Tcp.accept(isn: u32, syn: Segment, now: u64) -> Tcp {
+    Tcp {
+        state: .SynReceived, una: isn, next: isn, top: isn, out: [], input: [], timer: now,
+        want: plus(syn.seq, 1), peer_window: syn.window, mss: agreed_mss(syn.mss)
+    }
+}
+
+priv fn agreed_mss(m: u64) -> u64 { if m == 0 { 536 } else { std.num.clamp(m, 64, 1460) } }
+
+/// Queue data; returns how many bytes were taken.
+pub fn Tcp.send(mut t: Tcp, data: [u8]) -> u64 {
+    if t.closing || t.state == .Closed { return 0 }
+    let n = std.num.min(data.len(), SEND_MAX - t.out.len())
+    for i in 0..n { t.out.push(data[i]) }
+    n
+}
+
+/// Take up to `max` received bytes.
+pub fn Tcp.read(mut t: Tcp, max: u64) -> Vec<u8> {
+    let n = std.num.min(max, t.input.len())
+    let got: Vec<u8> = t.input.view_of()[0..n].to_vec()
+    let rest: Vec<u8> = t.input.view_of()[n..t.input.len()].to_vec()
+    t.input = move rest
+    // Tell a sender that was held back that there is room again.
+    if t.announced < t.mss * 2 && RECV_MAX - t.input.len() >= t.mss * 2 { t.need_ack = true }
+    got
+}
+
+pub fn Tcp.close(mut t: Tcp) { t.closing = true }
+
+/// Both directions finished, or the connection failed.
+pub fn Tcp.finished(t: Tcp) -> bool { t.state == .Closed || (t.fin_acked && t.peer_done) }
+
+priv fn Tcp.fail(mut t: Tcp) {
+    t.state = .Closed
+    t.reset = true
+}
+
+pub fn Tcp.on_segment(mut t: Tcp, s: Segment, now: u64) {
+    if t.state == .Closed { return }
+    if t.state == .SynSent {
+        let mine = s.flags & ACK != 0 && dist(s.ack, plus(t.una, 1)) == 0
+        if s.flags & RST != 0 {
+            if mine { t.fail() }
+            return
+        }
+        if s.flags & SYN == 0 || !mine { return }
+        t.una = s.ack
+        t.next = s.ack
+        t.top = s.ack
+        t.want = plus(s.seq, 1)
+        t.peer_window = s.window
+        t.mss = agreed_mss(s.mss)
+        t.cwnd = t.mss * 4
+        t.state = .Open
+        t.need_ack = true
+        t.rto = RTO_FIRST
+        t.tries = 0
+        t.timer = 0
+        return
+    }
+    if s.flags & RST != 0 {
+        // Only a reset at exactly the expected position counts (RFC 5961).
+        if dist(s.seq, t.want) == 0 { t.fail() } else { t.need_ack = true }
+        return
+    }
+    if s.flags & SYN != 0 {
+        // Our SYN-ACK was lost: send it again.
+        if t.state == .SynReceived { t.next = t.una } else { t.need_ack = true }
+        return
+    }
+    if s.flags & ACK == 0 { return }
+    if t.state == .SynReceived {
+        if dist(s.ack, plus(t.una, 1)) != 0 { return }
+        t.una = s.ack
+        t.next = s.ack
+        t.top = s.ack
+        t.cwnd = t.mss * 4
+        t.state = .Open
+        t.rto = RTO_FIRST
+        t.tries = 0
+        t.timer = 0
+    }
+    let ahead = dist(s.ack, t.una)
+    if ahead > 0 && dist(s.ack, t.top) <= 0 {
+        let n = ahead.to_u64()
+        let bytes = std.num.min(n, t.out.len())
+        // One more than the data acknowledges our FIN.
+        if n > t.out.len() { t.fin_acked = true }
+        let rest: Vec<u8> = t.out.view_of()[bytes..t.out.len()].to_vec()
+        t.out = move rest
+        t.una = s.ack
+        if dist(t.next, t.una) < 0 { t.next = t.una }
+        t.cwnd = std.num.min(t.cwnd + t.mss, 65535)
+        t.rto = RTO_FIRST
+        t.tries = 0
+        t.dups = 0
+        t.timer = if dist(t.top, t.una) > 0 { now + t.rto } else { 0 }
+    } else if ahead == 0 && s.data.len() == 0 && s.flags & FIN == 0 && s.window == t.peer_window && dist(t.top, t.una) > 0 {
+        t.dups += 1
+        if t.dups == 3 {
+            t.next = t.una
+            t.cwnd = std.num.max(t.cwnd / 2, t.mss * 2)
+        }
+    }
+    if ahead >= 0 { t.peer_window = s.window }
+    let len = s.data.len()
+    if len > 0 || s.flags & FIN != 0 {
+        t.need_ack = true
+        // Part of the segment may be old; anything beyond a gap is dropped and will be resent.
+        let old = dist(t.want, s.seq)
+        if old >= 0 && old.to_u64() <= len && !t.peer_done {
+            let skip = old.to_u64()
+            let fits = std.num.min(len - skip, RECV_MAX - t.input.len())
+            for i in 0..fits { t.input.push(s.data[skip + i]) }
+            t.want = plus(t.want, fits)
+            if s.flags & FIN != 0 && skip + fits == len {
+                t.peer_done = true
+                t.want = plus(t.want, 1)
+            }
+        }
+    }
+}
+
+/// Segments to send now. Call after every event and when `wake` is reached.
+pub fn Tcp.poll(mut t: Tcp, now: u64) -> Vec<Segment> {
+    let segs: Vec<Segment> = []
+    if t.state == .Closed { return segs }
+    let expired = t.timer != 0 && now >= t.timer
+    if expired {
+        t.tries += 1
+        if t.tries > TRIES {
+            t.fail()
+            return segs
+        }
+        t.next = t.una
+        if t.tries > 1 { t.rto = std.num.min(t.rto * 2, RTO_MAX) }
+        t.cwnd = t.mss * 2
+        t.timer = now + t.rto
+    }
+    if t.state == .SynSent || t.state == .SynReceived {
+        if dist(t.next, t.una) == 0 {
+            let first = t.state == .SynSent
+            segs.push(Segment {
+                seq: t.una, ack: t.want, flags: if first { SYN } else { SYN | ACK }, window: RECV_MAX, mss: 1460, data: []
+            })
+            t.next = plus(t.una, 1)
+            t.top = t.next
+            t.timer = now + t.rto
+        }
+        return segs
+    }
+    // A closed window is probed with one byte when the timer runs out, so an update that was
+    // lost cannot stall the connection for ever.
+    let window = std.num.min(t.peer_window, t.cwnd)
+    if window == 0 && expired { window = 1 }
+    let more = true
+    while more {
+        let sent = dist(t.next, t.una).to_u64()
+        let left = if t.out.len() > sent { t.out.len() - sent } else { 0 }
+        let room = if window > sent { window - sent } else { 0 }
+        let n = std.num.min(std.num.min(left, room), t.mss)
+        let fin = t.closing && !t.fin_acked && sent + n == t.out.len()
+        if n == 0 && !fin { more = false } else {
+            segs.push(Segment {
+                seq: t.next, ack: t.want, flags: ACK | if fin { FIN } else { 0 } | if n > 0 { PSH } else { 0 },
+                window: t.room(), data: t.out.view_of()[sent..sent + n].to_vec()
+            })
+            t.next = plus(t.next, n + if fin { 1 } else { 0 })
+            if dist(t.next, t.top) > 0 { t.top = t.next }
+            t.need_ack = false
+            if t.timer == 0 { t.timer = now + t.rto }
+            if fin { more = false }
+        }
+    }
+    // Data waiting behind a closed window needs the timer too.
+    if t.timer == 0 && t.out.len() > 0 { t.timer = now + t.rto }
+    if t.need_ack {
+        segs.push(Segment { seq: t.next, ack: t.want, flags: ACK, window: t.room(), data: [] })
+        t.need_ack = false
+    }
+    segs
+}
+
+priv fn Tcp.room(mut t: Tcp) -> u64 {
+    t.announced = RECV_MAX - t.input.len()
+    t.announced
+}
+
+/// When `poll` has work even if nothing arrives; 0 for never.
+pub fn Tcp.wake(t: Tcp) -> u64 { if t.state == .Closed { 0 } else { t.timer } }
+
+/// The reset that ends this connection at once.
+pub fn Tcp.abort(mut t: Tcp) -> Segment {
+    t.state = .Closed
+    Segment { seq: t.next, ack: t.want, flags: RST | ACK, data: [] }
+}

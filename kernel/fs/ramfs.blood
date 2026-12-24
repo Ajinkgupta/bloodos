@@ -11,6 +11,11 @@ pub struct File {
     pub size: u64 = 0
     pub base: u64 = 0
     pub pages: [u64; 32] = [0; 32]
+    /// Changed since it was last saved. Also set on a removed file until that is on disk.
+    pub dirty: bool = false
+    /// Generation and copy on disk; generation 0 means never saved.
+    pub gen: u64 = 0
+    pub copy: u64 = 0
 }
 
 pub fn Kernel.file_find(k: Kernel, path: Text) -> u64 {
@@ -20,10 +25,12 @@ pub fn Kernel.file_find(k: Kernel, path: Text) -> u64 {
     MAX_FILES
 }
 
-pub fn Kernel.file_add(mut k: Kernel, path: Text) -> u64 {
-    for f in 0..MAX_FILES {
+/// Slots below DISK_SLOTS have a place on disk; the rest are for boot modules.
+pub fn Kernel.file_add(mut k: Kernel, path: Text, module: bool) -> u64 {
+    let range = if module { (DISK_SLOTS, MAX_FILES) } else { (0u64, DISK_SLOTS) }
+    for f in range.0..range.1 {
         if !k.files[f].used {
-            k.files[f] = File { used: true, path }
+            k.files[f] = File { used: true, path, dirty: !module, gen: k.files[f].gen, copy: k.files[f].copy }
             return f
         }
     }
@@ -59,7 +66,7 @@ pub fn Kernel.file_write(mut k: Kernel, i: u64, path: Text, off: u64, src: u64, 
     let host = k.procs[i].caps & CAP_FS_HOST != 0
     let used = if host { 0 } else { k.storage_used(k.procs[i].ws) }
     if need > k.pmm.free || used > limit || need > limit - used { return E_QUOTA }
-    if f >= MAX_FILES { f = k.file_add(path) }
+    if f >= MAX_FILES { f = k.file_add(path, false) }
     if f >= MAX_FILES { return E_QUOTA }
     let done: u64 = 0
     while done < n {
@@ -71,12 +78,33 @@ pub fn Kernel.file_write(mut k: Kernel, i: u64, path: Text, off: u64, src: u64, 
         done += step
     }
     if off + n > k.files[f].size { k.files[f].size = off + n }
+    k.files[f].dirty = true
     n
 }
 
 pub fn Kernel.file_remove(mut k: Kernel, f: u64) needs { std.Unsafe } {
+    let old = k.files[f]
+    k.file_drop(f)
+    k.files[f] = File { dirty: true, gen: old.gen, copy: old.copy }
+}
+
+/// Forget slot `f` and free its memory without recording a removal.
+pub fn Kernel.file_drop(mut k: Kernel, f: u64) needs { std.Unsafe } {
     for g in 0..FILE_PAGES {
         if k.files[f].pages[g] != 0 { let _ = k.pmm.release(k.files[f].pages[g]) }
     }
     k.files[f] = File {}
+}
+
+/// Give file `f` the path `to`, replacing any file there. With a disk this is atomic: after a crash
+/// `to` is either the old file or the new one.
+pub fn Kernel.file_rename(mut k: Kernel, f: u64, to: Text) needs { Hal, std.Unsafe } {
+    let old = k.file_find(to)
+    if old == f { return }
+    k.files[f].path = to
+    let _ = k.save_slot(f)
+    if old < MAX_FILES {
+        k.file_remove(old)
+        let _ = k.save_slot(old)
+    }
 }

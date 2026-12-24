@@ -41,6 +41,17 @@ sys sys_info, 19
 sys sys_power, 20
 sys sys_clock, 21
 sys sys_args, 22
+sys sys_event, 23
+sys sys_frame_send, 24
+sys sys_frame_recv, 25
+sys sys_mac, 26
+sys sys_random, 27
+sys sys_time, 28
+sys sys_rename, 29
+sys sys_sync, 30
+sys sys_service_set, 31
+sys sys_service_get, 32
+sys sys_policy, 33
 .section .text.sys_rdtsc, "ax"
 .global sys_rdtsc
 sys_rdtsc: rdtsc; shl $32, %rdx; or %rdx, %rax; ret

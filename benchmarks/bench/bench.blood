@@ -13,7 +13,7 @@ pub fn main() {
         if a.len() > 0 && a[0] == "echo" {
             // Partner for the message round trip: answer until an empty message.
             let b: [u8; 64] = [0; 64]
-            while bloodos.Sys.recv(mut b) > 8 { let _ = bloodos.Sys.send(bloodos.word(b, 0), b[8..16]) }
+            while bloodos.Sys.recv(mut b, 0, bloodos.FOREVER) > 8 { let _ = bloodos.Sys.send(bloodos.word(b, 0), b[8..16]) }
             return
         }
         if a.len() > 0 { return }
@@ -32,7 +32,7 @@ pub fn main() {
         let t2 = bloodos.Sys.rdtsc()
         for _ in 0..rounds {
             let _ = bloodos.Sys.send(pid.to_u64(), "12345678")
-            let _ = bloodos.Sys.recv(mut b)
+            let _ = bloodos.Sys.recv(mut b, pid.to_u64(), bloodos.FOREVER)
         }
         show("message round trip (2 switches)", bloodos.Sys.rdtsc() - t2, rounds)
         let _ = bloodos.Sys.send(pid.to_u64(), "")

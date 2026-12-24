@@ -1,0 +1,79 @@
+namespace kernel
+
+pub const FRAME_MAX: u64 = 1514
+const RX_BUFFERS: u64 = 64
+const NET_HEADER: u64 = 10
+
+/// VirtIO network card. The kernel moves whole Ethernet frames and understands none of them;
+/// protocols live in the `net` service, the only process holding CAP_NET_RAW.
+@derive(Copy)
+pub struct Nic {
+    pub ok: bool = false
+    pub port: u64 = 0
+    pub irq: u64 = 255
+    pub mac: u64 = 0
+    pub rx: Queue = Queue {}
+    pub tx: Queue = Queue {}
+    pub rx_pages: [u64; 64] = [0; 64]
+    pub tx_page: u64 = 0
+}
+
+pub fn Kernel.nic_init(mut k: Kernel) needs { Hal, std.Unsafe } {
+    let dev = pci_find(0x1af4, 0x1000)
+    if dev.port == 0 { return }
+    let _ = virtio_start(dev.port, 0x20)
+    let rx = k.virtio_queue(dev.port, 0)
+    let tx = k.virtio_queue(dev.port, 1)
+    let n = Nic { port: dev.port, irq: dev.irq, rx, tx, tx_page: k.page() }
+    if rx.size < RX_BUFFERS || tx.size < 1 || n.tx_page == 0 {
+        virtio_fail(dev.port)
+        return
+    }
+    store16(tx.avail, 1)
+    for i in 0..RX_BUFFERS {
+        n.rx_pages[i] = k.page()
+        if n.rx_pages[i] == 0 {
+            virtio_fail(dev.port)
+            return
+        }
+        rx.describe(i, n.rx_pages[i], PAGE, 2, 0)
+    }
+    for i in 0..6u64 { n.mac |= Hal.inb((dev.port + V_CONFIG + i).to_u16()).to_u64() << (i * 8) }
+    virtio_ready(dev.port)
+    for i in 0..RX_BUFFERS { rx.submit(i) }
+    n.ok = true
+    k.nic = n
+}
+
+/// Send the frame in `scratch`. One is in flight at a time.
+pub fn Kernel.frame_send(mut k: Kernel, n: u64) -> bool needs { Hal, std.Unsafe } {
+    if !k.nic.ok || n < 14 || n > FRAME_MAX { return false }
+    let va = k.hhdm + k.nic.tx_page
+    Hal.zero(va, 80)
+    Hal.copy(va + NET_HEADER, k.scratch, n)
+    // Ethernet frames are at least 60 bytes; the rest was cleared above.
+    k.nic.tx.describe(0, k.nic.tx_page, NET_HEADER + std.num.max(n, 60), 0, 0)
+    k.nic.tx.submit(0)
+    let start = Hal.rdtsc()
+    while !k.nic.tx.done() {
+        if Hal.rdtsc() - start > k.tsc_khz * 1000 {
+            k.nic.ok = false
+            puts("[net] card stopped answering\n")
+            return false
+        }
+    }
+    let _ = k.nic.tx.take()
+    true
+}
+
+/// Move the next received frame into `scratch`. Returns its length, or 0.
+pub fn Kernel.frame_recv(mut k: Kernel) -> u64 needs { Hal, std.Unsafe } {
+    if !k.nic.ok || !k.nic.rx.done() { return 0 }
+    let got = k.nic.rx.take()
+    // The device chooses these numbers, so check them like any other input.
+    if got.0 >= RX_BUFFERS { return 0 }
+    let n = if got.1 > NET_HEADER { std.num.min(got.1 - NET_HEADER, FRAME_MAX) } else { 0 }
+    Hal.copy(k.scratch, k.hhdm + k.nic.rx_pages[got.0] + NET_HEADER, n)
+    k.nic.rx.submit(got.0)
+    n
+}

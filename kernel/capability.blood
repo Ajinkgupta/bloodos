@@ -13,7 +13,52 @@ pub const CAP_IPC: u64 = 32
 /// Signal processes that are not descendants, and revoke their capabilities.
 pub const CAP_ADMIN: u64 = 64
 pub const CAP_POWER: u64 = 128
-pub const CAP_ALL: u64 = 255
+/// Use the network service, for the destinations in the process's allowlist.
+pub const CAP_NET: u64 = 256
+/// Send and receive raw Ethernet frames. Only the network service holds this.
+pub const CAP_NET_RAW: u64 = 512
+pub const CAP_ALL: u64 = 1023
+
+pub const SERVICE_NET: u64 = 1
+pub const SERVICES: u64 = 4
+
+/// Whether a message may pass. Services answer anyone; anyone needs a service's capability to
+/// reach it; two ordinary processes both need CAP_IPC. `to` and `from` are service numbers or 0.
+pub fn may_send(from: u64, from_caps: u64, to: u64, to_caps: u64) -> bool {
+    if from != 0 { return true }
+    if to == SERVICE_NET { return from_caps & CAP_NET != 0 }
+    from_caps & to_caps & CAP_IPC != 0
+}
+
+/// Whether a comma-separated destination list only names entries of the parent's. `*` allows all.
+pub fn net_subset(child: Text, parent: Text) -> bool {
+    if child.len == 0 || parent.same(Text.of("*")) { return true }
+    let start: u64 = 0
+    for i in 0..child.len + 1 {
+        if i == child.len || child.bytes[i] == ',' {
+            if !net_has(parent, child, start, i) { return false }
+            start = i + 1
+        }
+    }
+    true
+}
+
+priv fn net_has(list: Text, item: Text, from: u64, to: u64) -> bool {
+    let start: u64 = 0
+    for i in 0..list.len + 1 {
+        if i == list.len || list.bytes[i] == ',' {
+            if i - start == to - from && to > from {
+                let same = true
+                for j in 0..to - from {
+                    if list.bytes[start + j] != item.bytes[from + j] { same = false }
+                }
+                if same { return true }
+            }
+            start = i + 1
+        }
+    }
+    false
+}
 
 /// A path a process with `caps` and workspace `ws` may use for `need` (read or write).
 pub fn may_access(caps: u64, ws: Text, path: Text, need: u64) -> bool {

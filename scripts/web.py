@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """BloodOS in a browser: one QEMU machine, its serial console shown on http://localhost:8080.
 
-Listens on localhost only. Whoever can open the page controls the virtual machine (not the host).
+Listens on localhost only. Whoever can open the page controls the virtual machine, which
+can reach the network this host can reach. Files are kept in build/disk.img.
 """
 import http.server, os, pathlib, subprocess, sys, threading, time
 
@@ -16,7 +17,8 @@ def machine():
     while True:
         vm = subprocess.Popen(
             ["qemu-system-x86_64", "-M", "q35", "-cpu", "max", "-m", "256", "-cdrom", str(ROOT / "build/bloodos.iso"),
-             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "none", "-no-reboot"],
+             "-display", "none", "-serial", "stdio", "-monitor", "none", "-nic", "user,model=virtio-net-pci",
+             "-drive", f"file={ROOT / 'build/disk.img'},format=raw,if=virtio", "-no-reboot"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         while data := os.read(vm.stdout.fileno(), 4096):
             with cond:
@@ -44,7 +46,7 @@ pre::after{content:"\\2588";color:#ff6b6b}
 <script>
 const t=document.getElementById('t'),h=document.querySelector('header');let s='',q=Promise.resolve();
 const send=x=>q=q.then(()=>fetch('key',{method:'POST',headers:{'X-BloodOS':'1'},body:x})).catch(()=>{});
-for(const c of ['help','status','ps','ls','attack all','bloodctl agent create dev','bloodctl agent start dev','bloodctl agent inspect dev','bloodctl agent logs dev']){const b=document.createElement('button');
+for(const c of ['help','status','ps','ls','date','net','net ping 10.0.2.2','net get http://example.com/','write /notes/hi still here after reboot','cat /notes/hi','reboot','attack all','bloodctl agent create dev','bloodctl agent start dev','bloodctl agent inspect dev','bloodctl agent logs dev']){const b=document.createElement('button');
 b.textContent=c;b.onclick=()=>{send(c+'\\r');t.focus()};h.append(b)}
 function put(x){for(const c of x){if(c=='\\b')s=s.slice(0,-1);else if(c!='\\r')s+=c}
 s=s.slice(-60000);const end=t.scrollHeight-t.scrollTop-t.clientHeight<40;t.textContent=s;if(end)t.scrollTop=t.scrollHeight}

@@ -7,7 +7,7 @@ MKISO := tools/image-builder/mkiso.sh
 ARCH := kernel/arch/x86_64
 RT := sdk/runtime/start.S sdk/runtime/rt.c
 
-PROGRAMS := init sh bloodctl worker bench hello spin attack
+PROGRAMS := init netd sh bloodctl net worker bench hello spin attack netprobe
 BINS := $(PROGRAMS:%=build/%)
 FILES := $(foreach p,$(PROGRAMS),build/$(p)=/system/bin/$(p))
 SDK := $(wildcard sdk/blood/*.blood sdk/runtime/*) tools/image-builder/bloodc.py
@@ -22,6 +22,8 @@ build/bloodos.elf: $(shell find kernel -name '*.blood' -o -name '*.S' -o -name '
 	@$(BLOODC) kernel kernel.main $@ $(ARCH)/cpu.S $(ARCH)/limine.S
 build/init: services/init/init.blood $(SDK)
 	@$(BLOODC) user init.main $@ $(RT)
+build/%: services/%/*.blood $(SDK)
+	@$(BLOODC) user $*.main $@ $(RT)
 build/%: tools/%/*.blood $(SDK)
 	@$(BLOODC) user $*.main $@ $(RT)
 build/%: examples/%/*.blood $(SDK)
@@ -41,14 +43,18 @@ build/bloodos.iso: $(ISO_DEPS)
 build/test-%.iso: $(ISO_DEPS)
 	@$(MKISO) $@ test-$* $(FILES)
 
-run: image
-	qemu-system-x86_64 -M q35 -cpu max -m 256 -cdrom build/bloodos.iso -display none -serial mon:stdio -nic none
-web: image
+build/disk.img:
+	@mkdir -p build
+	truncate -s 64M $@
+run: image build/disk.img
+	qemu-system-x86_64 -M q35 -cpu max -m 256 -cdrom build/bloodos.iso -display none -serial mon:stdio \
+	  -drive file=build/disk.img,format=raw,if=virtio -nic user,model=virtio-net-pci,hostfwd=tcp:127.0.0.1:8088-:8080
+web: image build/disk.img
 	python3 scripts/web.py
 
 test: check unit boot-test
 check: ; $(BLOOD) check
-unit: ; $(BLOOD) test kernel && $(BLOOD) test bloodctl && $(BLOOD) test worker
+unit: ; set -e; for p in kernel netd net sh bloodctl worker; do $(BLOOD) test $$p; done
 boot-test: image build/test-panic.iso build/test-trap.iso
 	python3 tests/boot/boot_test.py
 benchmark: image

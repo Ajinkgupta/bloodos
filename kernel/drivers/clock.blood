@@ -1,0 +1,53 @@
+namespace kernel
+
+priv fn cmos(reg: u8) -> u64 needs { Hal } {
+    Hal.outb(0x70, reg | 0x80)
+    Hal.inb(0x71).to_u64()
+}
+
+/// Seconds since 1970 for a UTC date.
+pub fn epoch(year: u64, month: u64, day: u64, hour: u64, min: u64, sec: u64) -> u64 {
+    let days: u64 = 0
+    for y in 1970..year { days += if leap(y) { 366 } else { 365 } }
+    let lengths: [u64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+    for m in 1..month { days += lengths[m - 1] }
+    if month > 2 && leap(year) { days += 1 }
+    (days + day - 1) * 86400 + hour * 3600 + min * 60 + sec
+}
+
+priv fn leap(y: u64) -> bool { y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) }
+
+/// Real-time clock as seconds since 1970, or 0 when it is missing or reads nonsense.
+pub fn rtc_seconds() -> u64 needs { Hal } {
+    let regs: [u8; 6] = [0, 2, 4, 7, 8, 9]
+    let last: [u64; 6] = [0; 6]
+    // The clock ticks while we read it: accept a value only when two reads agree.
+    for attempt in 0..8u64 {
+        let spins: u64 = 0
+        while cmos(10) & 0x80 != 0 && spins < 100_000 { spins += 1 }
+        let now: [u64; 6] = [0; 6]
+        let same = attempt > 0
+        for i in 0..6u64 {
+            now[i] = cmos(regs[i])
+            if now[i] != last[i] { same = false }
+        }
+        last = now
+        if same { break }
+    }
+    let mode = cmos(11)
+    let pm = last[2] & 0x80 != 0
+    last[2] = last[2] & 0x7f
+    if mode & 4 == 0 {
+        for i in 0..6u64 { last[i] = (last[i] >> 4) * 10 + (last[i] & 15) }
+    }
+    if mode & 2 == 0 { last[2] = last[2] % 12 + if pm { 12 } else { 0 } }
+    if last[0] > 59 || last[1] > 59 || last[2] > 23 || last[3] < 1 || last[3] > 31 || last[4] < 1 || last[4] > 12 || last[5] > 99 { return 0 }
+    epoch(2000 + last[5], last[4], last[3], last[2], last[1], last[0])
+}
+
+/// 64 unpredictable bits when the CPU has RDRAND; otherwise only a mixed timestamp.
+pub fn Kernel.random(mut k: Kernel) -> u64 needs { Hal } {
+    k.pool = (k.pool ^ Hal.rdtsc()).wrapping_mul(0x9e37_79b9_7f4a_7c15)
+    k.pool = k.pool ^ (k.pool >> 31)
+    k.pool ^ Hal.random()
+}

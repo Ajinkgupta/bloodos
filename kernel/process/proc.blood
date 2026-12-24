@@ -9,15 +9,19 @@ pub const BLOCK_WAIT: u64 = 3
 pub const BLOCK_SLEEP: u64 = 4
 pub const BLOCK_RECV: u64 = 5
 pub const ZOMBIE: u64 = 6
+pub const BLOCK_EVENT: u64 = 7
 
 pub const STACK_PAGES: u64 = 32
 pub const HEAP_BASE: u64 = 0x10_0000_0000
 pub const MAIL_SLOTS: u64 = 8
-pub const MAIL_SIZE: u64 = 512
+/// Longest message. A mail page holds: sequence (0 = empty), length, sender, data.
+pub const MESSAGE_MAX: u64 = 4064
+pub const NEVER: u64 = 0xffff_ffff_ffff_ffff
 /// CPU shares are enforced over this many ticks.
 pub const WINDOW: u64 = 10
 
 // Frame word indices (see arch/x86_64/cpu.S).
+pub const F_R9: u64 = 6
 pub const F_R8: u64 = 7
 pub const F_RDI: u64 = 9
 pub const F_RSI: u64 = 10
@@ -42,9 +46,9 @@ pub struct Proc {
     pub wake: u64 = 0
     pub frame: u64 = 0
     pub root: u64 = 0
-    pub mail: u64 = 0
-    pub mail_head: u64 = 0
-    pub mail_count: u64 = 0
+    pub mail: [u64; 8] = [0; 8]
+    /// Tick at which a timed wait gives up, 0 when none is running.
+    pub deadline: u64 = 0
     pub heap: u64 = 0
     pub caps: u64 = 0
     pub pages: u64 = 0
@@ -64,6 +68,8 @@ pub struct Proc {
     pub name: Text = Text {}
     pub ws: Text = Text {}
     pub args: Text = Text {}
+    /// Destinations the network service may open for this process.
+    pub net: Text = Text {}
 }
 
 pub fn Kernel.find(k: Kernel, pid: u64) -> u64 {
@@ -155,10 +161,12 @@ pub fn Kernel.release_memory(mut k: Kernel, i: u64) needs { Hal, std.Unsafe } {
     Hal.write_cr3(k.root)
     if k.procs[i].root != 0 { let _ = free_space(mut k.pmm, k.hhdm, k.procs[i].root) }
     if k.procs[i].frame != 0 { let _ = k.pmm.release(k.procs[i].frame - k.hhdm) }
-    if k.procs[i].mail != 0 { let _ = k.pmm.release(k.procs[i].mail - k.hhdm) }
+    for m in 0..MAIL_SLOTS {
+        if k.procs[i].mail[m] != 0 { let _ = k.pmm.release(k.procs[i].mail[m] - k.hhdm) }
+        k.procs[i].mail[m] = 0
+    }
     k.procs[i].root = 0
     k.procs[i].frame = 0
-    k.procs[i].mail = 0
     k.procs[i].pages = 0
 }
 
@@ -181,4 +189,37 @@ pub fn Kernel.reap(mut k: Kernel, i: u64) {
         if z.share < 100 && k.procs[l].share < 100 { k.procs[l].lent_share -= z.share }
     }
     k.procs[i] = Proc {}
+}
+
+/// Service number of a pid, 0 for an ordinary process.
+pub fn Kernel.service_of(k: Kernel, pid: u64) -> u64 {
+    for s in 1..SERVICES {
+        if k.services[s] == pid && pid != 0 { return s }
+    }
+    0
+}
+
+/// Oldest message for process `i` from `from` (0: anyone), as a mail slot, or MAIL_SLOTS.
+pub fn Kernel.mail_find(k: Kernel, i: u64, from: u64) -> u64 needs { std.Unsafe } {
+    let best = MAIL_SLOTS
+    let oldest = NEVER
+    for m in 0..MAIL_SLOTS {
+        let va = k.procs[i].mail[m]
+        if va != 0 && load64(va) != 0 && load64(va) < oldest && (from == 0 || load64(va + 16) == from) {
+            best = m
+            oldest = load64(va)
+        }
+    }
+    best
+}
+
+/// Start or check a timed wait of `ms` (NEVER: no limit). True once the time is over.
+pub fn Kernel.timed_out(mut k: Kernel, i: u64, ms: u64) -> bool {
+    if ms == NEVER { return false }
+    if ms == 0 { return true }
+    if k.procs[i].deadline == 0 {
+        k.procs[i].deadline = k.ticks + std.num.min(ms, 86_400_000) * HZ / 1000 + 1
+        return false
+    }
+    k.ticks >= k.procs[i].deadline
 }

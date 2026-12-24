@@ -101,6 +101,8 @@ priv fn attempt(what: str) -> u64 needs { bloodos.Sys, Raw, Bad } {
             let w = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", workspace: "/agents/a", pages: 50 })
             let q = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", pages: 100_000 })
             let k = bloodos.Sys.kill(1)
+            let n = bloodos.spawn(bloodos.Spec { path: "/system/bin/hello", name: "x", net: "example.com:80", pages: 50 })
+            if n != -1 || bloodos.Sys.service_set(1, bloodos.Sys.getpid()) != -1 { return 2 }
             if r == -1 && w == -1 && q == -4 && k == -1 { 0 } else { 1 }
         }
         "snoop" => {
@@ -127,8 +129,13 @@ priv fn attempt(what: str) -> u64 needs { bloodos.Sys, Raw, Bad } {
             }
             if bloodos.Sys.send(me, "one too many") != -5 { return 2 }
             let b: [u8; 512] = [0; 512]
-            if bloodos.Sys.recv(mut b) != 14 || bloodos.word(b, 0) != me { return 3 }
-            if std.text.from_utf8_lossy(b[8..14]) == "ping 0" { 0 } else { 4 }
+            if bloodos.Sys.recv(mut b, me, 1000) != 14 || bloodos.word(b, 0) != me { return 3 }
+            if std.text.from_utf8_lossy(b[8..14]) != "ping 0" { return 4 }
+            while bloodos.Sys.recv(mut b, 0, 0) > 0 {}
+            // A timed wait ends, and it ends about when it should.
+            let t = bloodos.Sys.clock()
+            if bloodos.Sys.recv(mut b, 0, 100) != -5 { return 5 }
+            if bloodos.Sys.clock() - t < 90 { 6 } else { 0 }
         }
         _ => 9
     }

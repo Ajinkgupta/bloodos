@@ -71,6 +71,24 @@ pub fn Pmm.alloc(mut p: Pmm) -> u64 needs { std.Unsafe } {
     0
 }
 
+/// `n` physically contiguous pages for a device, or 0. The contents are NOT cleared.
+pub fn Pmm.alloc_run(mut p: Pmm, n: u64) -> u64 needs { std.Unsafe } {
+    let run: u64 = 0
+    for page in 1..p.pages {
+        run = if p.taken(page) { 0 } else { run + 1 }
+        if run == n {
+            let first = page + 1 - n
+            for q in first..page + 1 {
+                let w = p.map + q / 64 * 8
+                store64(w, load64(w) | (1u64 << (q % 64)))
+            }
+            p.free -= n
+            return first * PAGE
+        }
+    }
+    0
+}
+
 /// Returns false for a bad address or a double free, and changes nothing.
 pub fn Pmm.release(mut p: Pmm, pa: u64) -> bool needs { std.Unsafe } {
     let page = pa / PAGE

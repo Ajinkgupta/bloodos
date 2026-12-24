@@ -1,15 +1,25 @@
 namespace init
 
-/// First process: keep a shell running and reap orphans.
+/// First process: keep the network service and a shell running and reap orphans.
 pub fn main() {
     provide { bloodos.Sys } {
         let shell: i64 = 0
+        let net: i64 = 0
+        let card = bloodos.Sys.mac() >= 0
         while true {
+            // Before the shell, which takes nearly all the memory that is left.
+            if card && net <= 0 {
+                net = bloodos.spawn(bloodos.Spec {
+                    path: "/system/bin/netd", name: "netd", caps: bloodos.NET_RAW | bloodos.CONSOLE, pages: 3072
+                })
+                let r = if net > 0 { bloodos.Sys.service_set(bloodos.SERVICE_NET, net.to_u64()) } else { net }
+                if r < 0 { bloodos.println("init: cannot start the network: ${bloodos.error_text(r)}") }
+            }
             if shell <= 0 {
                 let room = bloodos.spare()
                 shell = bloodos.spawn(bloodos.Spec {
                     path: "/system/bin/sh", name: "sh", caps: bloodos.ALL,
-                    pages: room.0 - room.0 / 16, procs: 28, storage_pages: room.0
+                    pages: room.0 - room.0 / 16, procs: 28, storage_pages: room.0, net: "*"
                 })
                 if shell < 0 {
                     bloodos.println("init: cannot start the shell: ${bloodos.error_text(shell)}")
@@ -18,6 +28,11 @@ pub fn main() {
             }
             if bloodos.wait(0) is .Some(e) {
                 if e.pid == shell.to_u64() { shell = 0 }
+                if card && e.pid == net.to_u64() {
+                    bloodos.println("init: network service ended (${e.code}), starting it again")
+                    let _ = bloodos.Sys.sleep(500)
+                    net = 0
+                }
             }
         }
     }
